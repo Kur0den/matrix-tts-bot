@@ -1,3 +1,5 @@
+[![Certified AI Slop Pro Max](https://narusenia.github.io/ai-slop-badge/badges/ai-slop-deluxe.svg)](https://narusenia.github.io/ai-slop-badge/)
+
 # matrix-tts-bot
 
 Matrix の通話（MatrixRTC / LiveKit）に「参加者」として入って、部屋のテキストを
