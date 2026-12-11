@@ -81,3 +81,27 @@ def test_streaming_reader_rejects_non_wav():
         assert "WAV" in str(exc)
     else:  # pragma: no cover
         raise AssertionError("エラーにならない")
+
+
+def test_stream_framer_keeps_remainder_across_chunks():
+    """端数のたびに 0 埋めすると無音が挟まるので、次のチャンクに持ち越す。"""
+    framer = audio.StreamFramer(960)
+    pcm = np.arange(2000, dtype=np.int16)
+    frames: list[np.ndarray] = []
+    for i in range(0, pcm.size, 137):          # 端数が毎回変わるように食わせる
+        frames.extend(framer.feed(pcm[i:i + 137]))
+    frames.append(framer.flush())
+    joined = np.concatenate(frames)
+    assert all(f.size == 960 for f in frames)
+    assert joined[:pcm.size].tolist() == pcm.tolist()
+    assert not joined[pcm.size:].any()          # 最後のぶんだけ 0 で埋まる
+
+
+def test_stream_framer_has_no_gaps_for_exact_multiples():
+    framer = audio.StreamFramer(960)
+    tone = np.ones(960 * 5, dtype=np.int16)
+    out = []
+    for i in range(0, tone.size, 500):
+        out.extend(framer.feed(tone[i:i + 500]))
+    joined = np.concatenate(out)
+    assert joined.tolist() == tone.tolist()

@@ -114,3 +114,35 @@ class StreamingWavReader:
                 self._header_done = True
                 return True
             pos += 8 + size + (size & 1)
+
+
+class StreamFramer:
+    """バラバラの長さで届く PCM を、ちょうど frame_samples ずつに切り直す。
+
+    端数をその場で 0 埋めすると、分割が来るたびに一瞬の無音が挟まって
+    プツプツ鳴る。余りは次のチャンクに持ち越す。
+    """
+
+    def __init__(self, frame_samples: int):
+        self.frame_samples = frame_samples
+        self._pending = np.zeros(0, dtype=np.int16)
+
+    def feed(self, pcm: np.ndarray) -> list[np.ndarray]:
+        pcm = pcm.astype(np.int16, copy=False)
+        buf = pcm if self._pending.size == 0 else np.concatenate([self._pending, pcm])
+        usable = (buf.size // self.frame_samples) * self.frame_samples
+        if usable == 0:
+            self._pending = buf
+            return []
+        frames = [buf[i:i + self.frame_samples]
+                  for i in range(0, usable, self.frame_samples)]
+        self._pending = buf[usable:]
+        return frames
+
+    def flush(self) -> np.ndarray:
+        """残りを取り出す（最後だけ 0 で埋める）。"""
+        if self._pending.size == 0:
+            return np.zeros(0, dtype=np.int16)
+        rest = self._pending
+        self._pending = np.zeros(0, dtype=np.int16)
+        return np.pad(rest, (0, self.frame_samples - rest.size))

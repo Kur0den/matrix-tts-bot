@@ -58,6 +58,7 @@ class CallSession:
         self._lock = asyncio.Lock()
         self._buffer: deque[np.ndarray] = deque()
         self._pump_task: asyncio.Task | None = None
+        self._framer = audio.StreamFramer(FRAME_SAMPLES)
         self._last_sample = 0
         self._silent = True
 
@@ -152,8 +153,8 @@ class CallSession:
         await self.speak_stream(_once(pcm))
 
     def feed(self, pcm: np.ndarray) -> None:
-        for chunk in audio.frame_chunks(pcm, audio.LIVEKIT_RATE, FRAME_MS):
-            self._buffer.append(np.frombuffer(chunk, dtype="<i2"))
+        for frame in self._framer.feed(pcm):
+            self._buffer.append(frame)
 
     async def speak_stream(self, chunks) -> None:
         """PCM のかたまりを順に受け取りながら流す（合成と再生を重ねる）。
@@ -174,6 +175,9 @@ class CallSession:
                     break
             async for pcm in stream:
                 self.feed(pcm)
+            rest = self._framer.flush()
+            if rest.size:
+                self._buffer.append(rest)
             while self._buffer:
                 await asyncio.sleep(FRAME_MS / 1000)
             await asyncio.sleep(TAIL_MS / 1000)

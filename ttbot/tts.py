@@ -201,7 +201,12 @@ class VoicevoxClient:
                 raise VoicevoxError(f"/streaming_synthesis が {resp.status_code}")
             async for chunk in resp.aiter_bytes():
                 for part in reader.feed(chunk):
-                    yield audio.to_48k(part, reader.rate)
+                    if reader.rate != audio.LIVEKIT_RATE:
+                        # 小分けのリサンプルは継ぎ目でノイズになる。まとめて作り直す
+                        pcm, _ = await self.synthesize(text, voice)
+                        yield pcm
+                        return
+                    yield part
 
     async def _query(self, text: str, voice: Voice | None) -> dict:
         voice = voice or Voice(speaker=0)
