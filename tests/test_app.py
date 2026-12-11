@@ -134,3 +134,27 @@ async def test_status_text_mentions_joined_rooms(tmp_path: Path):
     assert "入ってない" in app._status()
     _attach_session(app)
     assert "!r:example.org" in app._status()
+
+
+async def test_help_command_replies_with_list(tmp_path: Path):
+    app, _ = _app(tmp_path)
+    await app.handle_message("!r:example.org", "@u:example.org", "!tts help")
+    reply = app.client.sent[-1]
+    assert "!tts join" in reply
+    assert "!tts voice" in reply
+
+
+async def test_help_topic_and_unknown_topic(tmp_path: Path):
+    app, _ = _app(tmp_path)
+    await app.handle_message("!r:example.org", "@u:example.org", "!tts help voice")
+    assert app.client.sent[-1].startswith("!tts voice <話者ID|名前>")
+
+    await app.handle_message("!r:example.org", "@u:example.org", "!tts help うたう")
+    assert "できなかった" in app.client.sent[-1]
+    assert "知らないコマンド" in app.client.sent[-1]
+
+
+async def test_bare_prefix_shows_help(tmp_path: Path):
+    app, _ = _app(tmp_path)
+    await app.handle_message("!r:example.org", "@u:example.org", "!tts")
+    assert "!tts status" in app.client.sent[-1]

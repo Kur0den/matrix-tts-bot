@@ -90,6 +90,7 @@ uv run python -m ttbot --say 'てすと' --room '!room:server'   # 1回だけ喋
 | `!tts on` / `!tts off` | 自分の発言の読み上げを再開 / 停止 |
 | `!tts say <文>` | その場で1回だけ読む |
 | `!tts status` | どの部屋に入っているか |
+| `!tts help [コマンド]` | コマンド一覧、または1つぶんの説明（`!tts` だけでも同じ） |
 
 ## 仕組み
 

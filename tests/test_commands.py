@@ -54,3 +54,25 @@ def test_parse_speaker_accepts_id_and_name():
     assert commands.parse_speaker("ずんだもん") == "ずんだもん"
     with pytest.raises(commands.CommandError):
         commands.parse_speaker("  ")
+
+
+def test_help_lists_every_command_except_help_itself():
+    body = commands.help_text("!tts")
+    for name in commands.HELP_ITEMS:
+        if name == "help":
+            continue
+        assert name in body
+    assert "!tts join" in body
+    assert body.count("\n") >= len(commands.HELP_ITEMS) - 2
+
+
+def test_help_topic_returns_usage_and_description():
+    body = commands.help_text("!tts", "voice")
+    assert body.startswith("!tts voice <話者ID|名前>")
+    assert "自分の声を変える" in body
+    assert commands.help_text("!bot", "join").startswith("!bot join")
+
+
+def test_help_unknown_topic_raises():
+    with pytest.raises(commands.CommandError):
+        commands.help_text("!tts", "うたう")

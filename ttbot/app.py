@@ -16,16 +16,6 @@ from .store import Store
 from .tts import Voice, VoicevoxClient, VoicevoxError
 
 MEMBER_REFRESH_SEC = 3 * 60 * 60
-HELP = (
-    "!tts join — この部屋の通話に入って読み上げを始める\n"
-    "!tts leave — この部屋の通話から抜ける\n"
-    "!tts voice <話者ID か 名前> — 自分の声を変える\n"
-    "!tts param speed=1.2 pitch=0.0 intonation=1.0 volume=1.0 — 自分の声の調整\n"
-    "!tts show — 自分の設定を見る\n"
-    "!tts on / !tts off — 自分の発言の読み上げを再開 / 停止\n"
-    "!tts say <文> — その場で1回だけ読む\n"
-    "!tts status — どの部屋に入っているか"
-)
 
 
 class RoomSession:
@@ -174,7 +164,9 @@ class BotApp:
 
     async def _dispatch(self, room_id: str, sender: str, cmd: commands.Command) -> None:
         if cmd.name in ("help",):
-            await self.reply(room_id, HELP)
+            topic = cmd.args[0] if cmd.args else None
+            await self.reply(room_id, commands.help_text(
+                self.cfg.matrix.command_prefix, topic))
         elif cmd.name == "join":
             await self.reply(room_id, await self.join_room(room_id))
         elif cmd.name == "leave":
