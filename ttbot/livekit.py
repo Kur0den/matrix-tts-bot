@@ -25,6 +25,10 @@ class CallError(RuntimeError):
     pass
 
 
+async def _once(pcm: np.ndarray):
+    yield pcm
+
+
 class CallSession:
     """1部屋ぶんの LiveKit セッション（音声だけ）。"""
 
@@ -114,12 +118,18 @@ class CallSession:
 
     async def speak(self, pcm: np.ndarray) -> None:
         """48kHz mono の PCM をバッファに積み、流れ終わるまで待つ。"""
+        await self.speak_stream(_once(pcm))
+
+    def feed(self, pcm: np.ndarray) -> None:
+        self._buffer.extend(audio.frame_chunks(pcm, audio.LIVEKIT_RATE, FRAME_MS))
+
+    async def speak_stream(self, chunks) -> None:
+        """PCM のかたまりを順に受け取りながら流す（合成と再生を重ねる）。"""
         if not self._connected or self._source is None:
             raise CallError("通話に繋がってない")
         async with self._lock:
-            self._buffer.extend(
-                audio.frame_chunks(pcm, audio.LIVEKIT_RATE, FRAME_MS)
-            )
+            async for pcm in chunks:
+                self.feed(pcm)
             while self._buffer:
                 await asyncio.sleep(FRAME_MS / 1000)
             await asyncio.sleep(TAIL_MS / 1000)

@@ -47,3 +47,37 @@ def test_frame_chunks_pads_last_frame():
     chunks = list(audio.frame_chunks(pcm, 48000, frame_ms=20))
     assert len(chunks) == 2
     assert all(len(c) == 48000 // 1000 * 20 * 2 for c in chunks)
+
+
+def test_streaming_reader_handles_split_header_and_data():
+    """ヘッダもデータも途中で切れて届いても、届いたぶんだけ PCM になる。"""
+    original = np.arange(200, dtype=np.int16)
+    wav = _wav(original, 48000, channels=1)
+    reader = audio.StreamingWavReader()
+    parts: list[np.ndarray] = []
+    for i in range(0, len(wav), 7):        # 7バイトずつ、境界をまたがせて食わせる
+        parts.extend(reader.feed(wav[i:i + 7]))
+    joined = np.concatenate(parts)
+    assert joined.tolist() == original.tolist()
+    assert reader.rate == 48000
+    assert reader.channels == 1
+
+
+def test_streaming_reader_downmixes_stereo():
+    left = np.array([100, 200], dtype=np.int16)
+    right = np.array([300, 400], dtype=np.int16)
+    interleaved = np.stack([left, right], axis=1).reshape(-1)
+    wav = _wav(interleaved, 48000, channels=2)
+    reader = audio.StreamingWavReader()
+    out = np.concatenate(reader.feed(wav))
+    assert out.tolist() == [200, 300]
+
+
+def test_streaming_reader_rejects_non_wav():
+    reader = audio.StreamingWavReader()
+    try:
+        reader.feed(b"not a wav at all")
+    except ValueError as exc:
+        assert "WAV" in str(exc)
+    else:  # pragma: no cover
+        raise AssertionError("エラーにならない")

@@ -24,6 +24,10 @@ class FakeTTS:
         self.calls.append((text, voice.speaker))
         return np.zeros(960, dtype=np.int16), 48000
 
+    async def stream(self, text, voice):
+        self.calls.append((text, voice.speaker))
+        yield np.zeros(960, dtype=np.int16)
+
     async def resolve_speaker(self, spec):
         return 1 if isinstance(spec, str) else spec
 
@@ -36,6 +40,10 @@ class FakeCall:
 
     async def speak(self, pcm) -> None:
         self.spoken.append(int(pcm.size))
+
+    async def speak_stream(self, chunks) -> None:
+        async for pcm in chunks:
+            self.spoken.append(int(pcm.size))
 
     async def close(self) -> None:
         self.closed = True

@@ -55,3 +55,62 @@ def frame_chunks(pcm: np.ndarray, sample_rate: int = LIVEKIT_RATE,
 
 def silence(ms: int, sample_rate: int = LIVEKIT_RATE) -> np.ndarray:
     return np.zeros(int(sample_rate * ms / 1000), dtype=np.int16)
+
+
+class StreamingWavReader:
+    """WAV を少しずつ受け取って、届いたぶんだけ PCM にする。
+
+    `streaming_synthesis` は RIFF ヘッダの data サイズが不定なので、
+    ヘッダを自前で読み、以降を逐次 int16 にほぐす。
+    """
+
+    def __init__(self) -> None:
+        self._buf = bytearray()
+        self._header_done = False
+        self.channels = 1
+        self.rate = LIVEKIT_RATE
+        self.bits = 16
+
+    def feed(self, data: bytes) -> list[np.ndarray]:
+        self._buf.extend(data)
+        if not self._header_done and not self._parse_header():
+            return []
+        usable = len(self._buf) // 2 * 2
+        if usable == 0:
+            return []
+        raw = bytes(self._buf[:usable])
+        del self._buf[:usable]
+        pcm = np.frombuffer(raw, dtype="<i2")
+        if self.channels > 1:
+            whole = pcm.size // self.channels * self.channels
+            pcm = pcm[:whole].reshape(-1, self.channels).mean(axis=1).astype(np.int16)
+        return [pcm] if pcm.size else []
+
+    def _parse_header(self) -> bool:
+        buf = self._buf
+        if len(buf) < 12:
+            return False
+        if bytes(buf[0:4]) != b"RIFF" or bytes(buf[8:12]) != b"WAVE":
+            raise ValueError("WAV じゃないストリームが来た")
+        pos = 12
+        while True:
+            if len(buf) < pos + 8:
+                return False
+            chunk_id = bytes(buf[pos:pos + 4])
+            size = int.from_bytes(buf[pos + 4:pos + 8], "little")
+            if chunk_id == b"fmt ":
+                if len(buf) < pos + 8 + 16:
+                    return False
+                body = buf[pos + 8:pos + 24]
+                self.channels = int.from_bytes(body[2:4], "little")
+                self.rate = int.from_bytes(body[4:8], "little")
+                self.bits = int.from_bytes(body[14:16], "little")
+                if self.bits != 16:
+                    raise ValueError(f"16bit 以外の WAV は扱えない: {self.bits}bit")
+                pos += 8 + size + (size & 1)
+                continue
+            if chunk_id == b"data":
+                del buf[:pos + 8]
+                self._header_done = True
+                return True
+            pos += 8 + size + (size & 1)

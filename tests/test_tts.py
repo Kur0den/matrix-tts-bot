@@ -90,3 +90,50 @@ async def test_synthesis_error_is_raised():
         assert "audio_query" in str(exc)
     else:  # pragma: no cover
         raise AssertionError("エラーにならない")
+
+
+class _Chunks(httpx.AsyncByteStream):
+    def __init__(self, chunks: list[bytes]):
+        self.chunks = chunks
+
+    async def __aiter__(self):
+        for chunk in self.chunks:
+            yield chunk
+
+
+async def test_stream_synthesis_yields_progressive_pcm():
+    """streaming_synthesis の WAV を、届いた順に PCM にする。"""
+    pcm = np.arange(4800, dtype=np.int16)
+    wav = _wav(pcm, 48000)
+    pieces = [wav[i:i + 41] for i in range(0, len(wav), 41)]
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/audio_query":
+            return httpx.Response(200, json={})
+        if request.url.path == "/streaming_synthesis":
+            return httpx.Response(200, stream=_Chunks(pieces),
+                                  headers={"content-type": "audio/wav"})
+        return httpx.Response(404)
+
+    client = await _client(handler)
+    parts = [p async for p in client.stream("てすと", Voice(speaker=1))]
+    assert len(parts) > 3                      # 一気にではなく小分けで来る
+    assert np.concatenate(parts).tolist() == pcm.tolist()
+
+
+async def test_stream_falls_back_when_engine_lacks_streaming():
+    pcm = np.arange(100, dtype=np.int16)
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/audio_query":
+            return httpx.Response(200, json={})
+        if request.url.path == "/streaming_synthesis":
+            return httpx.Response(404)
+        if request.url.path == "/synthesis":
+            return httpx.Response(200, content=_wav(pcm, 48000))
+        return httpx.Response(404)
+
+    client = await _client(handler)
+    parts = [p async for p in client.stream("てすと", Voice(speaker=1))]
+    assert len(parts) == 1
+    assert parts[0].tolist() == pcm.tolist()

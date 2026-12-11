@@ -171,13 +171,46 @@ class VoicevoxClient:
         raise VoicevoxError(f"話者が見つからない: {spec}")
 
     async def synthesize(self, text: str, voice: Voice | None = None) -> tuple[np.ndarray, int]:
+        query = await self._query(text, voice)
+        synth = await self._http().post(
+            "/synthesis", params={"speaker": (voice or Voice(speaker=0)).speaker}, json=query
+        )
+        if synth.status_code != 200:
+            raise VoicevoxError(f"/synthesis が {synth.status_code}")
+        pcm, rate = audio.decode_wav(synth.content)
+        return audio.to_48k(pcm, rate), audio.LIVEKIT_RATE
+
+    async def stream(self, text: str, voice: Voice | None = None):
+        """届いたぶんから順に PCM を返す（/streaming_synthesis）。
+
+        エンジンが対応していなければ、丸ごと合成したものを1回だけ返す。
+        """
         voice = voice or Voice(speaker=0)
-        query_resp = await self._http().post(
+        query = await self._query(text, voice)
+        reader = audio.StreamingWavReader()
+        async with self._http().stream(
+            "POST", "/streaming_synthesis",
+            params={"speaker": voice.speaker}, json=query,
+        ) as resp:
+            if resp.status_code in (404, 405):
+                await resp.aclose()
+                pcm, _ = await self.synthesize(text, voice)
+                yield pcm
+                return
+            if resp.status_code != 200:
+                raise VoicevoxError(f"/streaming_synthesis が {resp.status_code}")
+            async for chunk in resp.aiter_bytes():
+                for part in reader.feed(chunk):
+                    yield audio.to_48k(part, reader.rate)
+
+    async def _query(self, text: str, voice: Voice | None) -> dict:
+        voice = voice or Voice(speaker=0)
+        resp = await self._http().post(
             "/audio_query", params={"text": text, "speaker": voice.speaker}
         )
-        if query_resp.status_code != 200:
-            raise VoicevoxError(f"/audio_query が {query_resp.status_code}")
-        query = query_resp.json()
+        if resp.status_code != 200:
+            raise VoicevoxError(f"/audio_query が {resp.status_code}")
+        query = resp.json()
         params = voice.params or {}
         query.update({
             "speedScale": float(params.get("speed", 1.0)),
@@ -187,10 +220,4 @@ class VoicevoxClient:
             "outputSamplingRate": audio.LIVEKIT_RATE,
             "outputStereo": False,
         })
-        synth = await self._http().post(
-            "/synthesis", params={"speaker": voice.speaker}, json=query
-        )
-        if synth.status_code != 200:
-            raise VoicevoxError(f"/synthesis が {synth.status_code}")
-        pcm, rate = audio.decode_wav(synth.content)
-        return audio.to_48k(pcm, rate), audio.LIVEKIT_RATE
+        return query

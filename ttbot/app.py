@@ -374,8 +374,7 @@ class BotApp:
             sender, body = await session.queue.get()
             try:
                 voice = _to_voice(self.store.get_voice(sender))
-                pcm, _ = await self.tts.synthesize(body, voice)
-                await session.call.speak(pcm)
+                await session.call.speak_stream(self.tts.stream(body, voice))
             except (VoicevoxError, CallError, asyncio.CancelledError) as exc:
                 if isinstance(exc, asyncio.CancelledError):
                     raise
