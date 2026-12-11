@@ -26,7 +26,7 @@ def test_call_member_matches_element_session_schema():
         livekit_service_url="https://livekit.example.org",
         livekit_alias="!room:example.org",
     )
-    assert content["m.call.intent"] == "video"
+    assert content["m.call.intent"] == "audio"
     assert content["scope"] == "m.room"
     assert content["membershipID"] == "@bot:example.org:DEV"
     assert content["device_id"] == "DEV"

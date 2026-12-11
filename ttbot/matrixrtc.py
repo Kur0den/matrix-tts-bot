@@ -50,7 +50,7 @@ def build_call_member(
         "application": "m.call",
         "call_id": call_id,
         "scope": "m.room",
-        "m.call.intent": "video",
+        "m.call.intent": "audio",
         "device_id": device_id,
         "membershipID": membership_override or membership_id(user_id, device_id),
         "session_id": session_id,

@@ -11,15 +11,13 @@ from livekit import rtc
 from . import audio
 from .sfu import SfuConfig, jwt_identity
 
-VIDEO_W, VIDEO_H = 160, 120
-
 
 class CallError(RuntimeError):
     pass
 
 
 class CallSession:
-    """1部屋ぶんの LiveKit セッション。"""
+    """1部屋ぶんの LiveKit セッション（音声だけ）。"""
 
     def __init__(self, room_id: str, sfu: SfuConfig, key: bytes | None = None,
                  identity: str | None = None, log: Any = None):
@@ -30,7 +28,6 @@ class CallSession:
         self.log = log
         self.room = rtc.Room()
         self._source: rtc.AudioSource | None = None
-        self._video_task: asyncio.Task | None = None
         self._connected = False
         self._lock = asyncio.Lock()
 
@@ -57,8 +54,6 @@ class CallSession:
 
         self.room.on("disconnected", self._on_disconnected)
         await self._publish_audio()
-        await self._publish_video()
-        self._video_task = asyncio.create_task(self._keep_video_alive())
         self._connected = True
         if self.log:
             self.log.info("livekit.connected", room_id=self.room_id,
@@ -77,29 +72,6 @@ class CallSession:
             track,
             rtc.TrackPublishOptions(source=rtc.TrackSource.SOURCE_MICROPHONE),
         )
-
-    async def _publish_video(self) -> None:
-        self._vsource = rtc.VideoSource(VIDEO_W, VIDEO_H)
-        track = rtc.LocalVideoTrack.create_video_track("camera", self._vsource)
-        await self.room.local_participant.publish_track(
-            track,
-            rtc.TrackPublishOptions(source=rtc.TrackSource.SOURCE_CAMERA),
-        )
-        await self._capture_black()
-
-    async def _capture_black(self) -> None:
-        frame = rtc.VideoFrame(
-            VIDEO_W, VIDEO_H, rtc.VideoBufferType.RGBA, bytes(VIDEO_W * VIDEO_H * 4)
-        )
-        self._vsource.capture_frame(frame)  # 同期API
-
-    async def _keep_video_alive(self) -> None:
-        try:
-            while True:
-                await asyncio.sleep(1.0)
-                await self._capture_black()
-        except asyncio.CancelledError:  # pragma: no cover - 終了時
-            raise
 
     async def speak(self, pcm: np.ndarray, frame_ms: int = 20) -> None:
         """48kHz mono の PCM を順番に流す。"""
@@ -124,9 +96,6 @@ class CallSession:
             await asyncio.sleep(0.02)
 
     async def close(self) -> None:
-        if self._video_task is not None:
-            self._video_task.cancel()
-            self._video_task = None
         try:
             await self.room.disconnect()
         finally:

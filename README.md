@@ -94,10 +94,10 @@ uv run python -m ttbot --say 'てすと' --room '!room:server'   # 1回だけ喋
 
 ## 仕組み
 
-1. `org.matrix.msc3401.call.member` を書いて「通話にいる」ことを示す
+1. `org.matrix.msc3401.call.member` を書いて「通話にいる」ことを示す（`focus_active` 必須・`expires` は相対ミリ秒）
 2. 部屋側の `livekit_service_url` を取り、自分のホームサーバの OpenID で `/sfu/get` から JWT をもらう
-3. 鍵を生成し、`room.e2ee_manager.key_provider.set_key(自分, key, 0)` で送出を暗号化し、鍵は to-device で配る
-4. `AudioSource`（48kHz mono）で TTS の PCM を流す。Element Call は映像トラックの無い参加者の音声を購読しないので、160×120 の黒を1枚 publish しておく
+3. 部屋が暗号化されているときだけ、鍵を作って `m.call.encryption_keys` を Olm で暗号化して配り、`key_provider.set_key` で送出を暗号化する
+4. `AudioSource`（48kHz mono）で TTS の PCM を流す。映像は出さない（`m.call.intent = audio`）
 5. 部屋ごとに 1 本のキューで順番に喋る
 
 ## 注意
