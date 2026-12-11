@@ -253,8 +253,17 @@ class BotApp:
             return "もう入ってる"
         sfu_cfg = await sfu.resolve_sfu(self.http, self.cfg.matrix, room_id)
         key = e2ee.new_key()
-        identity = sfu.jwt_identity(sfu_cfg.token) or matrixrtc.membership_id(
-            self.cfg.matrix.user_id, self.cfg.matrix.device_id)
+        identity = sfu.jwt_identity(sfu_cfg.token)
+        expected = matrixrtc.membership_id(self.cfg.matrix.user_id,
+                                           self.cfg.matrix.device_id)
+        if self.log:
+            self.log.info("sfu.token", identity=identity, expected=expected)
+        if identity and identity != expected:
+            if self.log:
+                self.log.warning("sfu.identity_mismatch", identity=identity,
+                                 expected=expected,
+                                 hint="SFU が device を認識していない。membershipID を identity に合わせる")
+        identity = identity or expected
 
         member = matrixrtc.build_call_member(
             user_id=self.cfg.matrix.user_id,
@@ -263,6 +272,7 @@ class BotApp:
             livekit_service_url=sfu_cfg.service_url or sfu_cfg.url,
             livekit_alias=room_id,
             call_id=self.call_id,
+            membership_override=identity,
         )
         style = self.store.get_kv(f"state_key_style:{room_id}") or "user_device"
         style = await matrixrtc.put_member(self.client, room_id, member,

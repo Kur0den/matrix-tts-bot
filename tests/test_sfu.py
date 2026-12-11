@@ -26,6 +26,42 @@ def test_build_sfu_request_trims_slash():
     assert body == {"room": "!r:x", "openid_token": {"a": 1}}
 
 
+def test_build_sfu_request_passes_device_id():
+    _, body = sfu.build_sfu_request("https://lk", "!r:x", {"a": 1}, "DEV")
+    assert body["device_id"] == "DEV"
+
+
+async def test_resolve_sfu_retries_without_device_id_when_rejected():
+    """device_id を受け付けない SFU なら、素の body でやり直す。"""
+    cfg = MatrixConfig(homeserver="https://hs", user_id="@bot:hs", device_id="DEV",
+                       access_token="tok")
+    attempts: list[dict[str, Any]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/rtc/transports"):
+            return httpx.Response(200, json={"transports": [
+                {"type": "livekit", "livekit_service_url": "https://lk"}]})
+        if request.url.path.endswith("/openid/request_token"):
+            return httpx.Response(200, json={"access_token": "openid"})
+        if request.url.path == "/sfu/get":
+            import json
+            body = json.loads(request.content)
+            attempts.append(body)
+            if "device_id" in body:
+                return httpx.Response(400, json={"error": "unknown field"})
+            return httpx.Response(200, json={
+                "url": "wss://lk",
+                "jwt": sfu.hs256_jwt({"sub": "@bot:hs:DEV"}, "s"),
+            })
+        return httpx.Response(404)
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        result = await sfu.resolve_sfu(client, cfg, "!r:hs")
+    assert len(attempts) == 2
+    assert "device_id" in attempts[0] and "device_id" not in attempts[1]
+    assert sfu.jwt_identity(result.token) == "@bot:hs:DEV"
+
+
 def test_parse_sfu_response_requires_url_and_token():
     cfg = sfu.parse_sfu_response({"url": "wss://lk", "jwt": "t"})
     assert cfg.url == "wss://lk" and cfg.token == "t"

@@ -42,6 +42,16 @@ def test_pick_focus_prefers_active_then_preferred():
     assert matrixrtc.pick_focus({"foci_active": [{"type": "other"}]}) is None
 
 
+def test_call_member_membership_can_follow_sfu_identity():
+    """SFU が決めた identity を membershipID にそのまま入れる。"""
+    content = matrixrtc.build_call_member(
+        user_id="@bot:example.org", device_id="DEV", session_id="s",
+        livekit_service_url="https://lk", livekit_alias="!r:x",
+        membership_override="@bot:example.org:",
+    )
+    assert content["membershipID"] == "@bot:example.org:"
+
+
 class _FakeClient:
     def __init__(self, response):
         if not isinstance(response, list):

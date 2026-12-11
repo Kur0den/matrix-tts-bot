@@ -34,8 +34,13 @@ def build_call_member(
     livekit_alias: str,
     call_id: str = "",
     now_ms: int | None = None,
+    membership_override: str | None = None,
 ) -> dict[str, Any]:
-    """Element Call が認識する形の call.member content を組み立てる。"""
+    """Element Call が認識する形の call.member content を組み立てる。
+
+    membership_override は、SFU が決めた LiveKit identity をそのまま入れるため。
+    Element はこの ID で LiveKit の参加者と突き合わせるので、ずれると表示されない。
+    """
     now = int(time.time() * 1000) if now_ms is None else now_ms
     return {
         "application": "m.call",
@@ -43,7 +48,7 @@ def build_call_member(
         "scope": "m.room",
         "m.call.intent": "video",
         "device_id": device_id,
-        "membershipID": membership_id(user_id, device_id),
+        "membershipID": membership_override or membership_id(user_id, device_id),
         "session_id": session_id,
         "created_ts": now,
         "expires": now + MEMBER_TTL_MS,

@@ -48,11 +48,14 @@ def pick_livekit_service(transports: list[dict[str, Any]]) -> str | None:
 
 
 def build_sfu_request(service_url: str, room_id: str,
-                      openid_token: dict[str, Any]) -> tuple[str, dict[str, Any]]:
-    return (
-        f"{service_url.rstrip('/')}/sfu/get",
-        {"room": room_id, "openid_token": openid_token},
-    )
+                      openid_token: dict[str, Any],
+                      device_id: str | None = None) -> tuple[str, dict[str, Any]]:
+    body: dict[str, Any] = {"room": room_id, "openid_token": openid_token}
+    if device_id:
+        # lk-jwt-service はこれで identity を `@user:server:DEVICE` にする。
+        # 無いと `@user:server:`（デバイス空）になり、Element が参加者と結びつけられない。
+        body["device_id"] = device_id
+    return (f"{service_url.rstrip('/')}/sfu/get", body)
 
 
 def parse_sfu_response(payload: dict[str, Any]) -> SfuConfig:
@@ -163,8 +166,12 @@ async def resolve_sfu(client: httpx.AsyncClient, cfg: MatrixConfig,
     if not service_url:
         raise SfuError("この部屋には livekit の focus が無い（Element Call の通話じゃない？）")
     openid = await get_openid(client, cfg)
-    endpoint, body = build_sfu_request(service_url, room_id, openid)
+    endpoint, body = build_sfu_request(service_url, room_id, openid, cfg.device_id)
     resp = await client.post(endpoint, json=body)
+    if resp.status_code in (400, 422):
+        # device_id を受け付けない実装なら、素の body でやり直す
+        body.pop("device_id", None)
+        resp = await client.post(endpoint, json=body)
     if resp.status_code != 200:
         raise SfuError(f"{endpoint} が {resp.status_code}: {resp.text[:200]}")
     result = parse_sfu_response(resp.json())
