@@ -14,7 +14,14 @@ def membership_id(user_id: str, device_id: str) -> str:
     return f"{user_id}:{device_id}"
 
 
-def member_state_key(user_id: str, device_id: str) -> str:
+# MSC3757 非対応のサーバ（ruma 系）では `@` で始まる state_key は user_id と完全一致が必要。
+STATE_KEY_STYLES = ("user_device", "user")
+
+
+def member_state_key(user_id: str, device_id: str,
+                     style: str = "user_device") -> str:
+    if style == "user":
+        return user_id
     return f"{user_id}_{device_id}"
 
 
@@ -63,30 +70,53 @@ def pick_focus(content: dict[str, Any]) -> dict[str, Any] | None:
 
 
 async def put_member(client, room_id: str, content: dict[str, Any],
-                     user_id: str, device_id: str) -> None:
+                     user_id: str, device_id: str,
+                     style: str = "user_device") -> str:
+    """call.member を書く。通った state_key の流儀を返す。
+
+    サーバが MSC3757 未対応だと `@user:server_DEVICE` は 403 になるので、
+    そのときは user_id そのものを state_key にして書き直す。
+    """
     resp = await client.room_put_state(
         room_id,
         CALL_MEMBER_TYPE,
         content,
-        state_key=member_state_key(user_id, device_id),
+        state_key=member_state_key(user_id, device_id, style),
     )
+    if style == "user_device" and _is_state_key_rejection(resp):
+        retry = await client.room_put_state(
+            room_id,
+            CALL_MEMBER_TYPE,
+            content,
+            state_key=member_state_key(user_id, device_id, "user"),
+        )
+        _check(retry, "call.member を書く")
+        return "user"
     _check(resp, "call.member を書く")
+    return style
 
 
-async def remove_member(client, room_id: str, user_id: str, device_id: str) -> None:
+async def remove_member(client, room_id: str, user_id: str, device_id: str,
+                        style: str = "user_device") -> None:
     resp = await client.room_put_state(
         room_id,
         CALL_MEMBER_TYPE,
         {},
-        state_key=member_state_key(user_id, device_id),
+        state_key=member_state_key(user_id, device_id, style),
     )
     _check(resp, "call.member を消す")
+
+
+def _is_state_key_rejection(resp: Any) -> bool:
+    message = str(getattr(resp, "message", resp))
+    return "state_key" in message or "state key" in message
 
 
 def _check(resp: Any, what: str) -> None:
     """nio はエラーを例外にせず返すので、ここで気づくようにする。"""
     if type(resp).__name__.endswith("Error"):
         raise RuntimeError(f"{what}のに失敗: {getattr(resp, 'message', resp)}")
+
 
 
 async def read_members(client, room_id: str) -> list[dict[str, Any]]:

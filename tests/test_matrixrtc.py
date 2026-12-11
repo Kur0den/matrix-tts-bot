@@ -44,17 +44,23 @@ def test_pick_focus_prefers_active_then_preferred():
 
 class _FakeClient:
     def __init__(self, response):
-        self.response = response
+        if not isinstance(response, list):
+            response = [response]
+        self.responses = response
         self.calls: list[dict] = []
 
     async def room_put_state(self, room_id, event_type, content, state_key=""):
         self.calls.append({"room_id": room_id, "type": event_type,
                            "content": content, "state_key": state_key})
-        return self.response
+        return self.responses[min(len(self.calls) - 1, len(self.responses) - 1)]
 
 
 class RoomPutStateError(Exception):
     message = "not allowed"
+
+
+class StateKeyError(Exception):
+    message = "Auth check failed: sender cannot send event with `state_key` matching another user's ID"
 
 
 async def test_put_member_writes_state_event_with_device_key():
@@ -62,11 +68,24 @@ async def test_put_member_writes_state_event_with_device_key():
     content = matrixrtc.build_call_member(
         user_id="@bot:example.org", device_id="DEV", session_id="s",
         livekit_service_url="https://lk", livekit_alias="!r:example.org")
-    await matrixrtc.put_member(client, "!r:example.org", content, "@bot:example.org", "DEV")
+    style = await matrixrtc.put_member(client, "!r:example.org", content,
+                                       "@bot:example.org", "DEV")
     call = client.calls[0]
+    assert style == "user_device"
     assert call["type"] == matrixrtc.CALL_MEMBER_TYPE
     assert call["state_key"] == "@bot:example.org_DEV"
     assert call["content"]["membershipID"] == "@bot:example.org:DEV"
+
+
+async def test_put_member_falls_back_to_user_id_state_key():
+    """MSC3757 非対応のサーバでは user_id そのものを state_key にして書き直す。"""
+    client = _FakeClient([StateKeyError(), object()])
+    style = await matrixrtc.put_member(client, "!r:example.org", {},
+                                       "@bot:example.org", "DEV")
+    assert style == "user"
+    assert [c["state_key"] for c in client.calls] == [
+        "@bot:example.org_DEV", "@bot:example.org",
+    ]
 
 
 async def test_put_member_raises_on_error_response():

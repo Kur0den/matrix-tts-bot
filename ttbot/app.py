@@ -264,8 +264,11 @@ class BotApp:
             livekit_alias=room_id,
             call_id=self.call_id,
         )
-        await matrixrtc.put_member(self.client, room_id, member,
-                                   self.cfg.matrix.user_id, self.cfg.matrix.device_id)
+        style = self.store.get_kv(f"state_key_style:{room_id}") or "user_device"
+        style = await matrixrtc.put_member(self.client, room_id, member,
+                                           self.cfg.matrix.user_id,
+                                           self.cfg.matrix.device_id, style=style)
+        self.store.set_kv(f"state_key_style:{room_id}", style)
         await self._send_keys(room_id, key)
 
         call = CallSession(room_id, sfu_cfg, key, identity=identity, log=self.log)
@@ -278,8 +281,10 @@ class BotApp:
 
     async def leave_room(self, room_id: str) -> str:
         session = self.sessions.pop(room_id, None)
+        style = self.store.get_kv(f"state_key_style:{room_id}") or "user_device"
         await matrixrtc.remove_member(self.client, room_id,
-                                      self.cfg.matrix.user_id, self.cfg.matrix.device_id)
+                                      self.cfg.matrix.user_id, self.cfg.matrix.device_id,
+                                      style=style)
         self.store.leave_room(room_id)
         if session is None:
             return "抜けた（入ってなかった）"
@@ -350,9 +355,12 @@ class BotApp:
                         livekit_alias=room_id,
                         call_id=self.call_id,
                     )
-                    await matrixrtc.put_member(self.client, room_id, member,
-                                               self.cfg.matrix.user_id,
-                                               self.cfg.matrix.device_id)
+                    style = self.store.get_kv(f"state_key_style:{room_id}") or "user_device"
+                    style = await matrixrtc.put_member(self.client, room_id, member,
+                                                       self.cfg.matrix.user_id,
+                                                       self.cfg.matrix.device_id,
+                                                       style=style)
+                    self.store.set_kv(f"state_key_style:{room_id}", style)
                 except Exception as exc:  # pragma: no cover
                     if self.log:
                         self.log.warning("member.refresh_failed", room_id=room_id,
