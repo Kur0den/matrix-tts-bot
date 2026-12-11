@@ -1,8 +1,14 @@
-"""LiveKit に参加して TTS の音声を流す。"""
+"""LiveKit に参加して TTS の音声を流す。
+
+送信は「喋ったときだけダッと流す」のではなく、**常に等速で 20ms ずつ**流す。
+sleep の積み重ねでペースが崩れると、受け側のジッター buffer が途切れて
+ぶちぶち・ノイズになるため、締切時刻を基準に送る。
+"""
 
 from __future__ import annotations
 
 import asyncio
+from collections import deque
 from typing import Any
 
 import numpy as np
@@ -10,6 +16,9 @@ from livekit import rtc
 
 from . import audio
 from .sfu import SfuConfig, jwt_identity
+
+FRAME_MS = 20
+TAIL_MS = 200
 
 
 class CallError(RuntimeError):
@@ -30,6 +39,9 @@ class CallSession:
         self._source: rtc.AudioSource | None = None
         self._connected = False
         self._lock = asyncio.Lock()
+        self._buffer: deque[bytes] = deque()
+        self._pump_task: asyncio.Task | None = None
+        self._silence = bytes(audio.LIVEKIT_RATE // 1000 * FRAME_MS * 2)
 
     @property
     def connected(self) -> bool:
@@ -54,6 +66,7 @@ class CallSession:
 
         self.room.on("disconnected", self._on_disconnected)
         await self._publish_audio()
+        self._pump_task = asyncio.create_task(self._pump())
         self._connected = True
         if self.log:
             self.log.info("livekit.connected", room_id=self.room_id,
@@ -66,36 +79,55 @@ class CallSession:
                              args=[str(a) for a in args][:2])
 
     async def _publish_audio(self) -> None:
-        self._source = rtc.AudioSource(audio.LIVEKIT_RATE, 1)
+        self._source = rtc.AudioSource(audio.LIVEKIT_RATE, 1, queue_size_ms=2000)
         track = rtc.LocalAudioTrack.create_audio_track("tts", self._source)
         await self.room.local_participant.publish_track(
             track,
-            rtc.TrackPublishOptions(source=rtc.TrackSource.SOURCE_MICROPHONE),
+            rtc.TrackPublishOptions(
+                source=rtc.TrackSource.SOURCE_MICROPHONE,
+                # DTX（無音を送らない最適化）は受け側で切れ目がプチッと鳴ることがあるので切る。
+                # red はパケットロス対策の冗長化。
+                dtx=False,
+                red=True,
+            ),
         )
 
-    async def speak(self, pcm: np.ndarray, frame_ms: int = 20) -> None:
-        """48kHz mono の PCM を順番に流す。"""
+    async def _pump(self) -> None:
+        """20ms ごとに、バッファがあれば音を、無ければ無音を流す。"""
+        loop = asyncio.get_running_loop()
+        frame_dur = FRAME_MS / 1000
+        next_at = loop.time()
+        while True:
+            chunk = self._buffer.popleft() if self._buffer else self._silence
+            frame = rtc.AudioFrame(
+                chunk, audio.LIVEKIT_RATE, 1,
+                samples_per_channel=len(chunk) // 2,
+            )
+            await self._source.capture_frame(frame)
+            next_at += frame_dur
+            delay = next_at - loop.time()
+            if delay > 0:
+                await asyncio.sleep(delay)
+            else:
+                # 追いつけないほど詰まったら基準を取り直す（遅れを溜めない）
+                next_at = loop.time()
+
+    async def speak(self, pcm: np.ndarray) -> None:
+        """48kHz mono の PCM をバッファに積み、流れ終わるまで待つ。"""
         if not self._connected or self._source is None:
             raise CallError("通話に繋がってない")
         async with self._lock:
-            for chunk in audio.frame_chunks(pcm, audio.LIVEKIT_RATE, frame_ms):
-                frame = rtc.AudioFrame(
-                    chunk, audio.LIVEKIT_RATE, 1,
-                    samples_per_channel=len(chunk) // 2,
-                )
-                await self._source.capture_frame(frame)
-                await asyncio.sleep(frame_ms / 1000)
-            await self._drain()
-
-    async def _drain(self, ms: int = 200) -> None:
-        pad = np.zeros(int(audio.LIVEKIT_RATE * ms / 1000), dtype=np.int16)
-        for chunk in audio.frame_chunks(pad, audio.LIVEKIT_RATE, 20):
-            frame = rtc.AudioFrame(chunk, audio.LIVEKIT_RATE, 1,
-                                  samples_per_channel=len(chunk) // 2)
-            await self._source.capture_frame(frame)
-            await asyncio.sleep(0.02)
+            self._buffer.extend(
+                audio.frame_chunks(pcm, audio.LIVEKIT_RATE, FRAME_MS)
+            )
+            while self._buffer:
+                await asyncio.sleep(FRAME_MS / 1000)
+            await asyncio.sleep(TAIL_MS / 1000)
 
     async def close(self) -> None:
+        if self._pump_task is not None:
+            self._pump_task.cancel()
+            self._pump_task = None
         try:
             await self.room.disconnect()
         finally:
