@@ -99,6 +99,13 @@ uv run python -m ttbot --say 'てすと' --room '!room:server'   # 1回だけ喋
 4. `AudioSource`（48kHz mono）で TTS の PCM を流す。Element Call は映像トラックの無い参加者の音声を購読しないので、160×120 の黒を1枚 publish しておく
 5. 部屋ごとに 1 本のキューで順番に喋る
 
+## 注意
+
+- E2EE の鍵まわり（`m.call.encryption_keys` を to-device で配り、per-participant 鍵で送出する部分）は
+  Matrix 側の仕様がまだ流動的で、Element Call との実地確認が済んでいない。まず暗号化なしの部屋で
+  音が出ることを確かめて、それから暗号化ありの部屋で試すのがおすすめ
+- 他の人の声を復号する（STT）方向は未実装
+
 ## テスト
 
 ```bash
