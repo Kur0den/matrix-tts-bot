@@ -5,7 +5,6 @@ from __future__ import annotations
 import asyncio
 import time
 from typing import Any
-
 import httpx
 import nio
 from nio.events.room_events import RoomMessageEmote, RoomMessageNotice, RoomMessageText
@@ -27,11 +26,14 @@ MESSAGE_TYPES = {
 
 
 class RoomSession:
-    def __init__(self, room_id: str, call: CallSession):
+    def __init__(self, room_id: str, call: CallSession,
+                 created_ts: int | None = None):
         self.room_id = room_id
         self.call = call
         self.queue: asyncio.Queue[tuple[str, str]] = asyncio.Queue()
         self.worker: asyncio.Task | None = None
+        self.created_ts = created_ts or int(time.time() * 1000)
+        self.refresh_count = 1
 
 
 class BotApp:
@@ -244,7 +246,8 @@ class BotApp:
             return "いまはどの通話にも入ってない"
         lines = []
         for room_id, session in self.sessions.items():
-            lines.append(f"{room_id}: 入ってる（キュー {session.queue.qsize()}）")
+            state = "入ってる" if session.call.connected else "切断済み"
+            lines.append(f"{room_id}: {state}（キュー {session.queue.qsize()}）")
         return "\n".join(lines)
 
     # --- 通話セッション ---
@@ -252,18 +255,23 @@ class BotApp:
         if room_id in self.sessions:
             return "もう入ってる"
         sfu_cfg = await sfu.resolve_sfu(self.http, self.cfg.matrix, room_id)
-        key = e2ee.new_key()
+        encrypted = await self._is_room_encrypted(room_id)
+        key = e2ee.new_key() if encrypted else None
+
         identity = sfu.jwt_identity(sfu_cfg.token)
         expected = matrixrtc.membership_id(self.cfg.matrix.user_id,
                                            self.cfg.matrix.device_id)
         if self.log:
             self.log.info("sfu.token", identity=identity, expected=expected)
-        if identity and identity != expected:
-            if self.log:
-                self.log.warning("sfu.identity_mismatch", identity=identity,
-                                 expected=expected,
-                                 hint="SFU が device を認識していない。membershipID を identity に合わせる")
+        if identity and identity != expected and self.log:
+            self.log.warning("sfu.identity_mismatch", identity=identity,
+                             expected=expected,
+                             hint="SFU が device を認識していない。membershipID を identity に合わせる")
         identity = identity or expected
+
+        # 先に SFU に繋いでから参加を表明する（見つかった時点で音が出せるように）
+        call = CallSession(room_id, sfu_cfg, key, identity=identity, log=self.log)
+        await call.connect()
 
         member = matrixrtc.build_call_member(
             user_id=self.cfg.matrix.user_id,
@@ -274,27 +282,63 @@ class BotApp:
             call_id=self.call_id,
             membership_override=identity,
         )
-        style = self.store.get_kv(f"state_key_style:{room_id}") or "user_device"
-        style = await matrixrtc.put_member(self.client, room_id, member,
-                                           self.cfg.matrix.user_id,
-                                           self.cfg.matrix.device_id, style=style)
+        style = self.store.get_kv(f"state_key_style:{room_id}") or "rtc"
+        try:
+            style = await matrixrtc.put_member(self.client, room_id, member,
+                                               self.cfg.matrix.user_id,
+                                               self.cfg.matrix.device_id,
+                                               style=style, call_id=self.call_id)
+        except RuntimeError:
+            await call.close()
+            raise
         self.store.set_kv(f"state_key_style:{room_id}", style)
-        await self._send_keys(room_id, key, identity)
+        self._drop_old_state_keys(room_id, style)
 
-        call = CallSession(room_id, sfu_cfg, key, identity=identity, log=self.log)
-        await call.connect()
         session = RoomSession(room_id, call)
         session.worker = asyncio.create_task(self._speak_worker(session))
         self.sessions[room_id] = session
         self.store.join_room(room_id)
+        if key is not None:
+            await self._send_keys(room_id, key, identity)
         return "通話に入った。この部屋のテキストを読むね"
+
+    async def _is_room_encrypted(self, room_id: str) -> bool:
+        room = (self.client.rooms or {}).get(room_id) if self.client else None
+        if room is not None:
+            return bool(getattr(room, "encrypted", False))
+        try:
+            resp = await self.client.room_get_state_event(room_id, "m.room.encryption")
+        except Exception:  # pragma: no cover - 取れないときは平文扱い
+            return False
+        return not type(resp).__name__.endswith("Error")
+
+    def _drop_old_state_keys(self, room_id: str, keep: str) -> None:
+        """前の流儀で書いた古い call.member を消す（残ると幽霊参加者になる）。"""
+        for old in matrixrtc.STATE_KEY_STYLES:
+            if old == keep:
+                continue
+            task = self.client.room_put_state(
+                room_id,
+                matrixrtc.CALL_MEMBER_TYPE,
+                {},
+                state_key=matrixrtc.member_state_key(
+                    self.cfg.matrix.user_id, self.cfg.matrix.device_id, old,
+                    self.call_id),
+            )
+            asyncio.create_task(self._ignore(task))
+
+    async def _ignore(self, awaitable: Any) -> None:
+        try:
+            await awaitable
+        except Exception:  # pragma: no cover - 掃除は失敗してよい
+            pass
 
     async def leave_room(self, room_id: str) -> str:
         session = self.sessions.pop(room_id, None)
-        style = self.store.get_kv(f"state_key_style:{room_id}") or "user_device"
+        style = self.store.get_kv(f"state_key_style:{room_id}") or "rtc"
         await matrixrtc.remove_member(self.client, room_id,
                                       self.cfg.matrix.user_id, self.cfg.matrix.device_id,
-                                      style=style)
+                                      style=style, call_id=self.call_id)
         self.store.leave_room(room_id)
         if session is None:
             return "抜けた（入ってなかった）"
@@ -368,13 +412,17 @@ class BotApp:
                         livekit_service_url=session.call.sfu.service_url or session.call.sfu.url,
                         livekit_alias=room_id,
                         call_id=self.call_id,
+                        expires_ms=matrixrtc.MEMBER_TTL_MS * session.refresh_count,
+                        created_ts=session.created_ts,
                     )
-                    style = self.store.get_kv(f"state_key_style:{room_id}") or "user_device"
+                    style = self.store.get_kv(f"state_key_style:{room_id}") or "rtc"
                     style = await matrixrtc.put_member(self.client, room_id, member,
                                                        self.cfg.matrix.user_id,
                                                        self.cfg.matrix.device_id,
-                                                       style=style)
+                                                       style=style,
+                                                       call_id=self.call_id)
                     self.store.set_kv(f"state_key_style:{room_id}", style)
+                    session.refresh_count += 1
                 except Exception as exc:  # pragma: no cover
                     if self.log:
                         self.log.warning("member.refresh_failed", room_id=room_id,

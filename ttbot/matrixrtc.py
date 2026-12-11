@@ -14,15 +14,18 @@ def membership_id(user_id: str, device_id: str) -> str:
     return f"{user_id}:{device_id}"
 
 
-# MSC3757 非対応のサーバ（ruma 系）では `@` で始まる state_key は user_id と完全一致が必要。
-STATE_KEY_STYLES = ("user_device", "user")
+# MatrixRTC の state key は `_${user_id}_${device_id}_${application}${call_id}`。
+# 先頭が `_` なので、`@` 始まりを拒む ruma 系サーバでも通る。
+STATE_KEY_STYLES = ("rtc", "user_device", "user")
 
 
 def member_state_key(user_id: str, device_id: str,
-                     style: str = "user_device") -> str:
+                     style: str = "rtc", call_id: str = "") -> str:
     if style == "user":
         return user_id
-    return f"{user_id}_{device_id}"
+    if style == "user_device":
+        return f"{user_id}_{device_id}"
+    return f"_{user_id}_{device_id}_m.call{call_id}"
 
 
 def build_call_member(
@@ -33,21 +36,17 @@ def build_call_member(
     livekit_service_url: str,
     livekit_alias: str,
     call_id: str = "",
-    now_ms: int | None = None,
+    expires_ms: int = MEMBER_TTL_MS,
+    created_ts: int | None = None,
     membership_override: str | None = None,
 ) -> dict[str, Any]:
-    """Element Call が認識する形の call.member content を組み立てる。
+    """matrix-js-sdk の makeMyMembership と同じ形の call.member content。
 
-    membership_override は、SFU が決めた LiveKit identity をそのまま入れるため。
-    Element はこの ID で LiveKit の参加者と突き合わせるので、ずれると表示されない。
+    - `expires` は created_ts からの**相対ミリ秒**（絶対時刻ではない）
+    - `focus_active` は必須。無いと Element はこのメンバーを捨てる
+    - 古い実装は `foci_preferred` だけを読むので、そこに SFU を入れる
     """
-    now = int(time.time() * 1000) if now_ms is None else now_ms
-    focus = {
-        "type": "livekit",
-        "livekit_service_url": livekit_service_url,
-        "livekit_alias": livekit_alias,
-    }
-    return {
+    content: dict[str, Any] = {
         "application": "m.call",
         "call_id": call_id,
         "scope": "m.room",
@@ -55,15 +54,19 @@ def build_call_member(
         "device_id": device_id,
         "membershipID": membership_override or membership_id(user_id, device_id),
         "session_id": session_id,
-        "created_ts": now,
-        "expires": now + MEMBER_TTL_MS,
-        # 旧実装（Element の Session 形式）は foci_preferred しか見ないので両方書く
-        "foci_active": [dict(focus)],
-        "foci_preferred": [dict(focus)],
-        "feeds": [
-            {"purpose": "m.usermedia", "audioMuted": False, "videoMuted": False}
+        "expires": expires_ms,
+        "focus_active": {"type": "livekit", "focus_selection": "multi_sfu"},
+        "foci_preferred": [
+            {
+                "type": "livekit",
+                "livekit_service_url": livekit_service_url,
+                "livekit_alias": livekit_alias,
+            }
         ],
     }
+    if created_ts is not None:
+        content["created_ts"] = created_ts
+    return content
 
 
 def pick_focus(content: dict[str, Any]) -> dict[str, Any] | None:
@@ -77,38 +80,37 @@ def pick_focus(content: dict[str, Any]) -> dict[str, Any] | None:
 
 async def put_member(client, room_id: str, content: dict[str, Any],
                      user_id: str, device_id: str,
-                     style: str = "user_device") -> str:
+                     style: str = "rtc", call_id: str = "") -> str:
     """call.member を書く。通った state_key の流儀を返す。
 
-    サーバが MSC3757 未対応だと `@user:server_DEVICE` は 403 になるので、
-    そのときは user_id そのものを state_key にして書き直す。
+    標準の `_user_device_m.call` から始めて、サーバに拒まれたら
+    `user_device` → `user` の順に落とす（古い実装や ruma 系のため）。
     """
-    resp = await client.room_put_state(
-        room_id,
-        CALL_MEMBER_TYPE,
-        content,
-        state_key=member_state_key(user_id, device_id, style),
-    )
-    if style == "user_device" and _is_state_key_rejection(resp):
-        retry = await client.room_put_state(
+    order = [style] + [s for s in STATE_KEY_STYLES if s != style]
+    last: Any = None
+    for candidate in order:
+        resp = await client.room_put_state(
             room_id,
             CALL_MEMBER_TYPE,
             content,
-            state_key=member_state_key(user_id, device_id, "user"),
+            state_key=member_state_key(user_id, device_id, candidate, call_id),
         )
-        _check(retry, "call.member を書く")
-        return "user"
-    _check(resp, "call.member を書く")
+        if not type(resp).__name__.endswith("Error"):
+            return candidate
+        last = resp
+        if not _is_state_key_rejection(resp):
+            break
+    _check(last, "call.member を書く")
     return style
 
 
 async def remove_member(client, room_id: str, user_id: str, device_id: str,
-                        style: str = "user_device") -> None:
+                        style: str = "rtc", call_id: str = "") -> None:
     resp = await client.room_put_state(
         room_id,
         CALL_MEMBER_TYPE,
         {},
-        state_key=member_state_key(user_id, device_id, style),
+        state_key=member_state_key(user_id, device_id, style, call_id),
     )
     _check(resp, "call.member を消す")
 

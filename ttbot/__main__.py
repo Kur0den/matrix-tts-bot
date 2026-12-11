@@ -113,9 +113,13 @@ def _join_preview(cfg: Config) -> dict:
         "state_key": matrixrtc.member_state_key(cfg.matrix.user_id or "@bot:example.org",
                                                 cfg.matrix.device_id or "DEVICE"),
         "content": content,
-        "key_event_type": e2ee.event_type(""),
-        "key_content_example": e2ee.build_content("", cfg.matrix.device_id or "DEVICE",
-                                                  b"\x00" * 32),
+        "key_event_type": e2ee.EVENT_PREFIX,
+        "key_content_example": e2ee.build_content(
+            "<room_id>",
+            content["membershipID"],
+            cfg.matrix.device_id or "DEVICE",
+            b"\x00" * 32,
+        ),
         "self_hosted_livekit": bool(service),
         "identity": sfu.jwt_identity(service.token) if service else None,
     }

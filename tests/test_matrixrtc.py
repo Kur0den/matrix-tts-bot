@@ -9,29 +9,37 @@ from ttbot import matrixrtc
 
 def test_membership_identity_and_state_key():
     assert matrixrtc.membership_id("@bot:example.org", "DEV") == "@bot:example.org:DEV"
-    assert matrixrtc.member_state_key("@bot:example.org", "DEV") == "@bot:example.org_DEV"
+    # 標準は `_${user}_${device}_${application}${call_id}`（先頭 _ なので ruma 系でも通る）
+    assert matrixrtc.member_state_key("@bot:example.org", "DEV") == \
+        "_@bot:example.org_DEV_m.call"
+    assert matrixrtc.member_state_key("@bot:example.org", "DEV", "user_device") == \
+        "@bot:example.org_DEV"
+    assert matrixrtc.member_state_key("@bot:example.org", "DEV", "user") == \
+        "@bot:example.org"
 
 
-def test_call_member_has_fields_element_needs():
+def test_call_member_matches_element_session_schema():
     content = matrixrtc.build_call_member(
         user_id="@bot:example.org",
         device_id="DEV",
         session_id="sess",
         livekit_service_url="https://livekit.example.org",
         livekit_alias="!room:example.org",
-        now_ms=1000,
     )
     assert content["m.call.intent"] == "video"
     assert content["scope"] == "m.room"
     assert content["membershipID"] == "@bot:example.org:DEV"
     assert content["device_id"] == "DEV"
-    assert content["session_id"] == "sess"
-    assert content["created_ts"] == 1000
-    assert content["expires"] > 1000
-    assert content["feeds"][0]["audioMuted"] is False
-    focus = content["foci_active"][0]
+    # expires は絶対時刻ではなく created_ts からの相対ミリ秒
+    assert content["expires"] == matrixrtc.MEMBER_TTL_MS
+    # 初回参加では created_ts を書かない（サーバの origin_server_ts を使う）
+    assert "created_ts" not in content
+    # focus_active が無いと Element はメンバーを捨てる
+    assert content["focus_active"] == {"type": "livekit", "focus_selection": "multi_sfu"}
+    focus = content["foci_preferred"][0]
     assert focus["type"] == "livekit"
     assert focus["livekit_alias"] == "!room:example.org"
+    assert "foci_active" not in content
 
 
 def test_pick_focus_prefers_active_then_preferred():
@@ -73,7 +81,7 @@ class StateKeyError(Exception):
     message = "Auth check failed: sender cannot send event with `state_key` matching another user's ID"
 
 
-async def test_put_member_writes_state_event_with_device_key():
+async def test_put_member_writes_state_event_with_rtc_key():
     client = _FakeClient(object())
     content = matrixrtc.build_call_member(
         user_id="@bot:example.org", device_id="DEV", session_id="s",
@@ -81,24 +89,25 @@ async def test_put_member_writes_state_event_with_device_key():
     style = await matrixrtc.put_member(client, "!r:example.org", content,
                                        "@bot:example.org", "DEV")
     call = client.calls[0]
-    assert style == "user_device"
+    assert style == "rtc"
     assert call["type"] == matrixrtc.CALL_MEMBER_TYPE
-    assert call["state_key"] == "@bot:example.org_DEV"
+    assert call["state_key"] == "_@bot:example.org_DEV_m.call"
     assert call["content"]["membershipID"] == "@bot:example.org:DEV"
 
 
-async def test_put_member_falls_back_to_user_id_state_key():
-    """MSC3757 非対応のサーバでは user_id そのものを state_key にして書き直す。"""
-    client = _FakeClient([StateKeyError(), object()])
+async def test_put_member_falls_back_when_state_key_rejected():
+    """state_key が拒まれたら user_device → user の順に落とす。"""
+    client = _FakeClient([StateKeyError(), StateKeyError(), object()])
     style = await matrixrtc.put_member(client, "!r:example.org", {},
                                        "@bot:example.org", "DEV")
     assert style == "user"
     assert [c["state_key"] for c in client.calls] == [
-        "@bot:example.org_DEV", "@bot:example.org",
+        "_@bot:example.org_DEV_m.call", "@bot:example.org_DEV", "@bot:example.org",
     ]
 
 
-async def test_put_member_raises_on_error_response():
+async def test_put_member_does_not_retry_on_other_errors():
     client = _FakeClient(RoomPutStateError())
     with pytest.raises(RuntimeError, match="call.member"):
         await matrixrtc.put_member(client, "!r:example.org", {}, "@bot:example.org", "DEV")
+    assert len(client.calls) == 1

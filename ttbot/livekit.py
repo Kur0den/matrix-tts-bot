@@ -21,7 +21,7 @@ class CallError(RuntimeError):
 class CallSession:
     """1部屋ぶんの LiveKit セッション。"""
 
-    def __init__(self, room_id: str, sfu: SfuConfig, key: bytes,
+    def __init__(self, room_id: str, sfu: SfuConfig, key: bytes | None = None,
                  identity: str | None = None, log: Any = None):
         self.room_id = room_id
         self.sfu = sfu
@@ -39,23 +39,36 @@ class CallSession:
         return self._connected
 
     async def connect(self) -> None:
-        options = rtc.RoomOptions(
-            auto_subscribe=False,
-            encryption=rtc.E2EEOptions(key_provider_options=rtc.KeyProviderOptions()),
-        )
+        if self.key is None:
+            # 暗号化していない部屋では他クライアントも E2EE 無しで入る。
+            # こちらだけ暗号化すると音が復号されないので、E2EE を切って繋ぐ。
+            options = rtc.RoomOptions(auto_subscribe=False)
+        else:
+            options = rtc.RoomOptions(
+                auto_subscribe=False,
+                encryption=rtc.E2EEOptions(key_provider_options=rtc.KeyProviderOptions()),
+            )
         await self.room.connect(self.sfu.url, self.sfu.token, options)
 
-        manager = self.room.e2ee_manager
-        if manager is not None and manager.key_provider is not None:
-            manager.key_provider.set_key(self.identity, self.key, 0)
+        if self.key is not None:
+            manager = self.room.e2ee_manager
+            if manager is not None and manager.key_provider is not None:
+                manager.key_provider.set_key(self.identity, self.key, 0)
 
+        self.room.on("disconnected", self._on_disconnected)
         await self._publish_audio()
         await self._publish_video()
         self._video_task = asyncio.create_task(self._keep_video_alive())
         self._connected = True
         if self.log:
             self.log.info("livekit.connected", room_id=self.room_id,
-                          identity=self.identity)
+                          identity=self.identity, e2ee=self.key is not None)
+
+    def _on_disconnected(self, *args: Any) -> None:
+        self._connected = False
+        if self.log:
+            self.log.warning("livekit.disconnected_by_server", room_id=self.room_id,
+                             args=[str(a) for a in args][:2])
 
     async def _publish_audio(self) -> None:
         self._source = rtc.AudioSource(audio.LIVEKIT_RATE, 1)

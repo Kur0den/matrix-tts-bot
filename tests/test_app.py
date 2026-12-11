@@ -32,6 +32,7 @@ class FakeCall:
         self.spoken: list[int] = []
         self.sfu = SimpleNamespace(service_url="", url="wss://lk")
         self.closed = False
+        self.connected = True
 
     async def speak(self, pcm) -> None:
         self.spoken.append(int(pcm.size))
