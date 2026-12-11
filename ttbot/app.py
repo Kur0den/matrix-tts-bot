@@ -56,7 +56,7 @@ class BotApp:
 
     # --- 起動・停止 ---
     async def start(self) -> None:
-        await self.tts.start()
+        await self.tts.start(wait_seconds=min(self.cfg.voicevox.timeout, 60.0))
         if self.http is None:
             self.http = httpx.AsyncClient(timeout=30.0)
         self.client = await self._login()

@@ -52,6 +52,21 @@ docker_image = "voicevox/voicevox_engine:cpu-latest"
 
 `device_id` は固定の文字列でよい。`membershipID` と LiveKit の identity の突き合わせに使う。
 
+## docker compose で建てる
+
+```bash
+cp config.example.toml config.toml      # 無いと docker がディレクトリを作ってしまう
+cp .env.example .env && chmod 600 .env  # access token を書く
+docker compose up -d --build
+docker compose logs -f bot
+```
+
+- `bot` と `voicevox`（`voicevox/voicevox_engine:cpu-latest`）の2サービス。エンジンは `127.0.0.1:50021` にだけ開ける
+- コンテナ内のボットは `http://voicevox:50021` を叩く（compose が `TTBOT_VOICEVOX_*` を設定する）
+- 外のエンジン（自宅ホストの VOICEVOX など）を使うなら、`.env` に `TTBOT_VOICEVOX_URL=http://192.168.x.x:50021` を書いて `voicevox` サービスと `depends_on` を消す
+- `config.toml` は `/app/config.toml` に読み取り専用でマウント、`./data` が DB（join 状態・ユーザーごとの声）の置き場
+- `voicevox.mode = "docker"` は「ボットをホストで直接動かして、docker でエンジンを起こす」用。コンテナの中では使わない
+
 ## 使い方
 
 ```bash

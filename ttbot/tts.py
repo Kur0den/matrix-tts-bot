@@ -109,11 +109,24 @@ class VoicevoxClient:
     def url(self) -> str:
         return self._url
 
-    async def start(self) -> None:
+    async def start(self, wait_seconds: float = 0.0) -> None:
         if self.docker is not None:
             self._url = await self.docker.ensure()
         self._client = httpx.AsyncClient(base_url=self._url.rstrip("/"),
                                          timeout=self.cfg.timeout)
+        if wait_seconds > 0:
+            await self._wait_ready(wait_seconds)
+
+    async def _wait_ready(self, wait_seconds: float) -> None:
+        """エンジンが立ち上がるまで少し待つ（compose で先に起動する場合用）。"""
+        deadline = asyncio.get_running_loop().time() + wait_seconds
+        while asyncio.get_running_loop().time() < deadline:
+            try:
+                await self.version()
+                return
+            except (httpx.HTTPError, VoicevoxError):
+                await asyncio.sleep(1.0)
+        raise VoicevoxError(f"VOICEVOX に繋がらない（{self._url}・{wait_seconds:.0f}秒待った）")
 
     async def close(self) -> None:
         if self._client is not None:

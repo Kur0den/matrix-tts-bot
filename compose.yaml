@@ -1,0 +1,28 @@
+services:
+  bot:
+    build: .
+    image: matrix-tts-bot:latest
+    restart: unless-stopped
+    init: true
+    env_file:
+      - .env
+    environment:
+      # コンテナの中では compose の voicevox を HTTP で叩く。
+      # 外のエンジン（自宅ホストなど）を使うときは .env の TTBOT_VOICEVOX_URL で上書きして、
+      # 下の voicevox サービスを消す。
+      TTBOT_DATA_DIR: /data
+      TTBOT_VOICEVOX_MODE: http
+      TTBOT_VOICEVOX_URL: ${TTBOT_VOICEVOX_URL:-http://voicevox:50021}
+    volumes:
+      - ./data:/data
+      - ./config.toml:/app/config.toml:ro
+    command: ["--config", "/app/config.toml"]
+    depends_on:
+      voicevox:
+        condition: service_started
+
+  voicevox:
+    image: voicevox/voicevox_engine:cpu-latest
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:50021:50021"
