@@ -67,20 +67,37 @@ class BotApp:
 
     async def _login(self) -> nio.AsyncClient:
         cfg = self.cfg.matrix
+        store_path = self.cfg.db_path.parent / "nio"
+        store_path.mkdir(parents=True, exist_ok=True)
+        crypto = crypto_available()
         client = nio.AsyncClient(
             cfg.homeserver,
             cfg.user_id,
             device_id=cfg.device_id,
-            store_path=str(self.cfg.db_path.parent / "nio"),
+            store_path=str(store_path),
+            config=nio.AsyncClientConfig(
+                encryption_enabled=crypto, store_sync_tokens=True
+            ),
         )
+        client.user_id = cfg.user_id
         if cfg.access_token:
             client.access_token = cfg.access_token
         else:
             resp = await client.login(cfg.password, device_name="ttbot")
             if isinstance(resp, nio.LoginError):
                 raise RuntimeError(f"ログインできない: {resp.message}")
+            client.user_id = cfg.user_id
+        if crypto:
+            try:
+                client.load_store()
+            except Exception as exc:  # pragma: no cover - 壊れた store は作り直せない
+                if self.log:
+                    self.log.warning("crypto.store_failed", error=str(exc))
         if self.log:
-            self.log.info("matrix.login", user_id=cfg.user_id, device_id=cfg.device_id)
+            self.log.info("matrix.login", user_id=cfg.user_id, device_id=cfg.device_id,
+                          encryption=bool(client.olm))
+            if not client.olm:
+                self.log.warning("crypto.disabled", hint="暗号化された部屋では本文を読めない")
         return client
 
     async def stop(self) -> None:
@@ -117,6 +134,9 @@ class BotApp:
 
     # --- sync の処理 ---
     async def handle_sync(self, resp: nio.SyncResponse) -> None:
+        if self.log:
+            self.log.debug("sync.received", next_batch=getattr(resp, "next_batch", None),
+                           to_device=len(getattr(resp, "to_device_events", None) or []))
         for event in getattr(resp, "to_device_events", None) or []:
             if self.log and str(getattr(event, "type", "")).startswith(e2ee.EVENT_PREFIX):
                 keys = e2ee.parse_content(getattr(event, "content", {}) or {})
@@ -125,6 +145,9 @@ class BotApp:
         for room_id, info in ((getattr(rooms, "join", None) or {}) if rooms else {}).items():
             timeline = getattr(info, "timeline", None)
             for event in (getattr(timeline, "events", None) or []):
+                if self.log:
+                    self.log.debug("room.event", room_id=room_id,
+                                   type=getattr(event, "type", type(event).__name__))
                 await self.handle_event(room_id, event)
 
     async def handle_event(self, room_id: str, event: Any) -> None:
@@ -133,11 +156,20 @@ class BotApp:
                 await self.handle_message(room_id, getattr(event, "sender", "") or "",
                                           getattr(event, "body", "") or "", msgtype)
                 return
+        if self.log and str(getattr(event, "type", "")) == "m.room.encrypted":
+            self.log.warning("room.encrypted_event", room_id=room_id,
+                             hint="nio の E2EE（matrix-nio[e2e]）が無いと本文を読めない")
 
     async def handle_message(self, room_id: str, sender: str, body: str,
                              msgtype: str = "m.text") -> None:
+        # 自分の発言は最初に捨てる（返事が返事を呼ぶ無限ループを防ぐ）
+        if sender == self.cfg.matrix.user_id:
+            return
         prefix = self.cfg.matrix.command_prefix
         if body.strip().startswith(prefix):
+            if self.log:
+                self.log.info("command.received", room_id=room_id, sender=sender,
+                              body=body.strip()[:80])
             await self.handle_command(room_id, sender, body)
             return
         if room_id not in self.sessions:
@@ -339,6 +371,15 @@ class BotApp:
         if type(resp).__name__.endswith("Error") and self.log:
             self.log.warning("reply.failed", room_id=room_id,
                              error=getattr(resp, "message", str(resp)))
+
+
+def crypto_available() -> bool:
+    """暗号化（matrix-nio[e2e]）が使えるか。無くても平文の部屋なら動く。"""
+    try:
+        import vodozemac  # noqa: F401
+    except ImportError:
+        return False
+    return True
 
 
 def _to_voice(voice) -> Voice:

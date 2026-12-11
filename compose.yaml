@@ -16,7 +16,7 @@ services:
     volumes:
       - ./data:/data
       - ./config.toml:/app/config.toml:ro
-    command: ["--config", "/app/config.toml"]
+    command: ["--config", "/app/config.toml", "--log-level", "${TTBOT_LOG_LEVEL:-info}"]
     depends_on:
       voicevox:
         condition: service_started

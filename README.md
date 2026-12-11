@@ -102,10 +102,13 @@ uv run python -m ttbot --say 'てすと' --room '!room:server'   # 1回だけ喋
 
 ## 注意
 
-- E2EE の鍵まわり（`m.call.encryption_keys` を to-device で配り、per-participant 鍵で送出する部分）は
+- E2EE（暗号化された部屋）は `matrix-nio[e2e]`（vodozemac）で読む・書く。crypto の状態は
+  `data/nio/` に置くので、**消すと端末が作り直されて未検証の新しい端末に見える**（相手側で再検証が要る）
+- 通話側の E2EE（`m.call.encryption_keys` を to-device で配り、per-participant 鍵で送出する部分）は
   Matrix 側の仕様がまだ流動的で、Element Call との実地確認が済んでいない。まず暗号化なしの部屋で
   音が出ることを確かめて、それから暗号化ありの部屋で試すのがおすすめ
 - 他の人の声を復号する（STT）方向は未実装
+- 自分の投稿には反応しない（返事が返事を呼ばないように、送信者チェックを最初にしている）
 
 ## テスト
 

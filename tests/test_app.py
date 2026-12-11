@@ -112,7 +112,9 @@ async def test_dry_run_logs_commands_instead_of_joining(tmp_path: Path):
     app = BotApp(cfg, log=Log(), voicevox=FakeTTS(),
                  store=Store(tmp_path / "ttbot.db"), dry_run=True)
     await app.handle_message("!r:example.org", "@u:example.org", "!tts join")
-    assert events and events[0][0] == "command.dry_run"
+    names = [name for name, _ in events]
+    assert "command.dry_run" in names
+    assert "command.received" in names
     assert app.sessions == {}
 
 
@@ -172,6 +174,23 @@ def _text_event(body: str, sender: str = "@u:example.org"):
     })
 
 
+async def test_own_messages_are_ignored_entirely(tmp_path: Path):
+    """自分の返事（!tts で始まる）を自分のコマンドとして拾わないこと。"""
+    app, _ = _app(tmp_path)
+    session = _attach_session(app)
+    own = app.cfg.matrix.user_id
+    await app.handle_message("!r:example.org", own, "!tts <コマンド> で操作するの")
+    assert app.client.sent == []
+    await app.handle_message("!r:example.org", own, "ふつうの文")
+    assert session.queue.qsize() == 0
+
+
+async def test_other_users_commands_still_work(tmp_path: Path):
+    app, _ = _app(tmp_path)
+    await app.handle_message("!r:example.org", "@u:example.org", "!tts help")
+    assert app.client.sent and app.client.sent[-1].startswith("!tts ")
+
+
 async def test_handle_event_reads_parsed_text_event(tmp_path: Path):
     app, _ = _app(tmp_path)
     session = _attach_session(app)
@@ -226,3 +245,34 @@ async def test_handle_sync_reads_key_events_and_room_messages(tmp_path: Path):
     await app.handle_sync(resp)
     sender, body = session.queue.get_nowait()
     assert (sender, body) == ("@u:example.org", "よろしく")
+
+
+def test_crypto_available_matches_import():
+    from ttbot.app import crypto_available
+
+    try:
+        import vodozemac  # noqa: F401
+    except ImportError:
+        expected = False
+    else:
+        expected = True
+    assert crypto_available() is expected
+
+
+async def test_encrypted_event_warns_instead_of_silence(tmp_path: Path):
+    cfg = load(None, environ={
+        "TTBOT_MATRIX_USER_ID": "@bot:example.org",
+        "TTBOT_MATRIX_DEVICE_ID": "DEV",
+        "TTBOT_DATA_DIR": str(tmp_path),
+    })
+    warnings: list[tuple[str, dict]] = []
+
+    class Log:
+        def info(self, name, **kw): ...
+        def warning(self, name, **kw): warnings.append((name, kw))
+
+    app = BotApp(cfg, log=Log(), voicevox=FakeTTS(),
+                 store=Store(tmp_path / "ttbot.db"))
+    await app.handle_event("!r:example.org", SimpleNamespace(
+        type="m.room.encrypted", content={"ciphertext": "x"}))
+    assert warnings and warnings[0][0] == "room.encrypted_event"

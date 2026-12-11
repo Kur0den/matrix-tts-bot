@@ -13,7 +13,7 @@ WORKDIR /app
 
 # 依存だけ先に入れて、コードを変えてもレイヤを使い回せるようにする
 COPY pyproject.toml uv.lock ./
-RUN uv sync --frozen --no-dev --no-install-project
+RUN uv sync --frozen --no-dev --extra e2e --no-install-project
 
 COPY ttbot ./ttbot
 COPY config.example.toml ./

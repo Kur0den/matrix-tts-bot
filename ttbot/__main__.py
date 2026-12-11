@@ -5,6 +5,8 @@ from __future__ import annotations
 import argparse
 import asyncio
 import json
+import logging
+import os
 import sys
 
 import structlog
@@ -33,7 +35,8 @@ def build_parser() -> argparse.ArgumentParser:
                    help="sync してコマンド解釈だけログに出す（通話には入らない）")
     p.add_argument("--room", default=None, help="対象の部屋 ID")
     p.add_argument("--say", default=None, help="1回だけ読む文（--room と一緒に）")
-    p.add_argument("--log-level", default="info")
+    p.add_argument("--log-level", default=os.environ.get("TTBOT_LOG_LEVEL", "info"),
+                   choices=("debug", "info", "warning", "error"))
     return p
 
 
@@ -46,14 +49,21 @@ def _config(args: argparse.Namespace) -> Config:
 
 
 def _log(level: str):
+    levels = {
+        "debug": logging.DEBUG, "info": logging.INFO,
+        "warning": logging.WARNING, "error": logging.ERROR,
+    }
     structlog.configure(
+        wrapper_class=structlog.make_filtering_bound_logger(
+            levels.get(level.lower(), logging.INFO)
+        ),
         processors=[
             structlog.processors.add_log_level,
             structlog.processors.TimeStamper(fmt="iso", utc=True),
             structlog.dev.ConsoleRenderer(colors=False),
         ],
     )
-    return structlog.get_logger().bind(level=level)
+    return structlog.get_logger()
 
 
 def main(argv: list[str] | None = None) -> int:
