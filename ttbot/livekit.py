@@ -18,7 +18,10 @@ from . import audio
 from .sfu import SfuConfig, jwt_identity
 
 FRAME_MS = 20
+FRAME_SAMPLES = audio.LIVEKIT_RATE // 1000 * FRAME_MS
 TAIL_MS = 200
+PRIME_MS = 1500       # 喋り始める前に溜める量（合成のむらで途切れないように）
+FADE_SAMPLES = 192    # 4ms @48kHz。無音との境目のプツッを消す
 
 
 class CallError(RuntimeError):
@@ -27,6 +30,16 @@ class CallError(RuntimeError):
 
 async def _once(pcm: np.ndarray):
     yield pcm
+
+
+def _fade_in(pcm: np.ndarray, n: int = FADE_SAMPLES) -> np.ndarray:
+    """無音から戻るときの頭を短く ramp して、いきなり音が始まるプツッを消す。"""
+    if pcm.size == 0:
+        return pcm
+    out = pcm.astype(np.float32)
+    k = min(n, out.size)
+    out[:k] *= np.linspace(0.0, 1.0, k, dtype=np.float32)
+    return out.astype(np.int16)
 
 
 class CallSession:
@@ -43,9 +56,10 @@ class CallSession:
         self._source: rtc.AudioSource | None = None
         self._connected = False
         self._lock = asyncio.Lock()
-        self._buffer: deque[bytes] = deque()
+        self._buffer: deque[np.ndarray] = deque()
         self._pump_task: asyncio.Task | None = None
-        self._silence = bytes(audio.LIVEKIT_RATE // 1000 * FRAME_MS * 2)
+        self._last_sample = 0
+        self._silent = True
 
     @property
     def connected(self) -> bool:
@@ -97,15 +111,15 @@ class CallSession:
         )
 
     async def _pump(self) -> None:
-        """20ms ごとに、バッファがあれば音を、無ければ無音を流す。"""
+        """20ms ごとに、バッファがあれば音を、無ければ（なめらかに消える）無音を流す。"""
         loop = asyncio.get_running_loop()
         frame_dur = FRAME_MS / 1000
         next_at = loop.time()
         while True:
-            chunk = self._buffer.popleft() if self._buffer else self._silence
+            samples = self._next_frame()
             frame = rtc.AudioFrame(
-                chunk, audio.LIVEKIT_RATE, 1,
-                samples_per_channel=len(chunk) // 2,
+                samples.astype("<i2").tobytes(), audio.LIVEKIT_RATE, 1,
+                samples_per_channel=samples.size,
             )
             await self._source.capture_frame(frame)
             next_at += frame_dur
@@ -116,19 +130,49 @@ class CallSession:
                 # 追いつけないほど詰まったら基準を取り直す（遅れを溜めない）
                 next_at = loop.time()
 
+    def _next_frame(self) -> np.ndarray:
+        if self._buffer:
+            samples = self._buffer.popleft()
+            if self._silent:
+                samples = _fade_in(samples)
+                self._silent = False
+            self._last_sample = int(samples[-1])
+            return samples
+        # 途切れた: 直前のサンプルから 4ms かけて 0 に落とす（いきなり 0 にするとプツッと鳴る）
+        quiet = np.zeros(FRAME_SAMPLES, dtype=np.int16)
+        if not self._silent and self._last_sample != 0:
+            ramp = np.linspace(self._last_sample, 0, FADE_SAMPLES).astype(np.int16)
+            quiet[:FADE_SAMPLES] = ramp
+        self._silent = True
+        self._last_sample = 0
+        return quiet
+
     async def speak(self, pcm: np.ndarray) -> None:
         """48kHz mono の PCM をバッファに積み、流れ終わるまで待つ。"""
         await self.speak_stream(_once(pcm))
 
     def feed(self, pcm: np.ndarray) -> None:
-        self._buffer.extend(audio.frame_chunks(pcm, audio.LIVEKIT_RATE, FRAME_MS))
+        for chunk in audio.frame_chunks(pcm, audio.LIVEKIT_RATE, FRAME_MS):
+            self._buffer.append(np.frombuffer(chunk, dtype="<i2"))
 
     async def speak_stream(self, chunks) -> None:
-        """PCM のかたまりを順に受け取りながら流す（合成と再生を重ねる）。"""
+        """PCM のかたまりを順に受け取りながら流す（合成と再生を重ねる）。
+
+        いきなり流し始めると、合成が追いつかない瞬間に無音が挟まって
+        プツプツ鳴るので、少し溜まるまで待ってから喋り始める。
+        """
         if not self._connected or self._source is None:
             raise CallError("通話に繋がってない")
+        prime_samples = audio.LIVEKIT_RATE // 1000 * PRIME_MS
         async with self._lock:
-            async for pcm in chunks:
+            primed = 0
+            stream = chunks.__aiter__()
+            async for pcm in stream:
+                self.feed(pcm)
+                primed += int(pcm.size)
+                if primed >= prime_samples:
+                    break
+            async for pcm in stream:
                 self.feed(pcm)
             while self._buffer:
                 await asyncio.sleep(FRAME_MS / 1000)
