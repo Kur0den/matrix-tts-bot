@@ -15,6 +15,7 @@ import os
 import time
 from dataclasses import dataclass
 from typing import Any
+from urllib.parse import quote
 
 import httpx
 
@@ -25,7 +26,7 @@ TRANSPORT_PATHS = (
     "/_matrix/client/v1/rtc/transports",
     "/_matrix/client/unstable/org.matrix.msc4143/rtc/transports",
 )
-OPENID_PATH = "/_matrix/client/v3/openid/request_token"
+OPENID_PATH = "/_matrix/client/v3/user/{user_id}/openid/request_token"
 
 
 class SfuError(RuntimeError):
@@ -139,10 +140,11 @@ async def fetch_transports(client: httpx.AsyncClient, cfg: MatrixConfig) -> list
 
 
 async def get_openid(client: httpx.AsyncClient, cfg: MatrixConfig) -> dict[str, Any]:
+    path = OPENID_PATH.format(user_id=quote(cfg.user_id, safe=""))
     resp = await client.post(
-        f"{cfg.homeserver.rstrip('/')}{OPENID_PATH}",
+        f"{cfg.homeserver.rstrip('/')}{path}",
         headers={"Authorization": f"Bearer {cfg.access_token}"},
-        json={"user_id": cfg.user_id},
+        json={},
     )
     if resp.status_code != 200:
         raise SfuError(f"OpenID が {resp.status_code}: {resp.text[:200]}")

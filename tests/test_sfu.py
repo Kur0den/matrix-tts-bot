@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from typing import Any
+
 import httpx
 import pytest
 
@@ -55,6 +57,7 @@ async def test_resolve_sfu_walks_openid_and_sfu_get():
     cfg = MatrixConfig(homeserver="https://hs", user_id="@bot:hs", device_id="DEV",
                        access_token="tok")
     calls: list[str] = []
+    seen: dict[str, Any] = {}
 
     def handler(request: httpx.Request) -> httpx.Response:
         calls.append(f"{request.method} {request.url.path}")
@@ -62,6 +65,8 @@ async def test_resolve_sfu_walks_openid_and_sfu_get():
             return httpx.Response(200, json={"transports": [
                 {"type": "livekit", "livekit_service_url": "https://lk"}]})
         if request.url.path.endswith("/openid/request_token"):
+            seen["openid_path"] = request.url.raw_path.decode()
+            seen["openid_body"] = request.content.decode()
             return httpx.Response(200, json={"access_token": "openid"})
         if request.url.path == "/sfu/get":
             import json
@@ -75,3 +80,18 @@ async def test_resolve_sfu_walks_openid_and_sfu_get():
     assert result.url == "wss://lk"
     assert result.token == "jwt-1"
     assert calls[0].endswith("/rtc/transports")
+    # OpenID はユーザーごとのパスで、user_id はエスケープされる
+    assert seen["openid_path"] == "/_matrix/client/v3/user/%40bot%3Ahs/openid/request_token"
+    assert seen["openid_body"] == "{}"
+
+
+async def test_get_openid_reports_error():
+    cfg = MatrixConfig(homeserver="https://hs", user_id="@bot:hs", device_id="DEV",
+                       access_token="tok")
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(404, json={"errcode": "M_UNRECOGNIZED"})
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        with pytest.raises(sfu.SfuError, match="OpenID"):
+            await sfu.get_openid(client, cfg)
