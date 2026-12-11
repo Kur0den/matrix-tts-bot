@@ -1,0 +1,93 @@
+"""MatrixRTC の call.member イベントを扱う。"""
+
+from __future__ import annotations
+
+import time
+from typing import Any
+
+CALL_MEMBER_TYPE = "org.matrix.msc3401.call.member"
+MEMBER_TTL_MS = 4 * 60 * 60 * 1000
+
+
+def membership_id(user_id: str, device_id: str) -> str:
+    """LiveKit の identity と突き合わせるための識別子。"""
+    return f"{user_id}:{device_id}"
+
+
+def member_state_key(user_id: str, device_id: str) -> str:
+    return f"{user_id}_{device_id}"
+
+
+def build_call_member(
+    *,
+    user_id: str,
+    device_id: str,
+    session_id: str,
+    livekit_service_url: str,
+    livekit_alias: str,
+    call_id: str = "",
+    now_ms: int | None = None,
+) -> dict[str, Any]:
+    """Element Call が認識する形の call.member content を組み立てる。"""
+    now = int(time.time() * 1000) if now_ms is None else now_ms
+    return {
+        "application": "m.call",
+        "call_id": call_id,
+        "scope": "m.room",
+        "m.call.intent": "video",
+        "device_id": device_id,
+        "membershipID": membership_id(user_id, device_id),
+        "session_id": session_id,
+        "created_ts": now,
+        "expires": now + MEMBER_TTL_MS,
+        "foci_active": [
+            {
+                "type": "livekit",
+                "livekit_service_url": livekit_service_url,
+                "livekit_alias": livekit_alias,
+            }
+        ],
+        "feeds": [
+            {"purpose": "m.usermedia", "audioMuted": False, "videoMuted": False}
+        ],
+    }
+
+
+def pick_focus(content: dict[str, Any]) -> dict[str, Any] | None:
+    """member content から livekit の focus を1つ選ぶ。"""
+    for key in ("foci_active", "foci_preferred"):
+        for focus in content.get(key) or []:
+            if focus.get("type") == "livekit" and focus.get("livekit_service_url"):
+                return focus
+    return None
+
+
+async def put_member(client, room_id: str, content: dict[str, Any],
+                     user_id: str, device_id: str) -> None:
+    await client.room_put_state(
+        room_id,
+        CALL_MEMBER_TYPE,
+        content,
+        state_key=member_state_key(user_id, device_id),
+    )
+
+
+async def remove_member(client, room_id: str, user_id: str, device_id: str) -> None:
+    await client.room_put_state(
+        room_id,
+        CALL_MEMBER_TYPE,
+        {},
+        state_key=member_state_key(user_id, device_id),
+    )
+
+
+async def read_members(client, room_id: str) -> list[dict[str, Any]]:
+    try:
+        resp = await client.room_get_state(room_id)
+    except Exception:  # pragma: no cover - ネットワーク失敗は呼び出し側で扱う
+        return []
+    out: list[dict[str, Any]] = []
+    for event in getattr(resp, "events", []) or []:
+        if getattr(event, "type", "") == CALL_MEMBER_TYPE and getattr(event, "content", None):
+            out.append(event.content)
+    return out

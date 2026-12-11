@@ -1,0 +1,26 @@
+[voicevox]
+# VOICEVOX の供給元: "http"（既に動いている API）か "docker"（自分で起動する）
+# http は自宅ホストの VOICEVOX を指してもいい。docker はこのマシンで docker が動くときだけ。
+mode = "http"
+url = "http://127.0.0.1:50021"
+
+# mode = "docker" のとき使う
+docker_image = "voicevox/voicevox_engine:cpu-latest"
+docker_name = "voicevox-engine"
+docker_port = 50021
+timeout = 120.0
+
+[matrix]
+# ボットのアカウントがあるサーバ。入る部屋は連合先でもよい。
+homeserver = "https://matrix.org"
+user_id = "@your-bot:matrix.org"
+device_id = "TTBOTDEVICE"
+# access token はここに書かず、環境変数 TTBOT_MATRIX_ACCESS_TOKEN か
+# chmod 600 の .env から渡す
+command_prefix = "!tts"
+
+[tts]
+max_chars = 200
+default_speaker = 3
+read_history = false
+data_dir = "data"

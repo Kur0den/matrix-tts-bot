@@ -1,0 +1,339 @@
+"""sync ループ・コマンド・部屋ごとの通話セッションをつなぐ本体。"""
+
+from __future__ import annotations
+
+import asyncio
+import time
+from typing import Any
+
+import httpx
+import nio
+
+from . import commands, e2ee, matrixrtc, sfu, text
+from .config import Config
+from .livekit import CallError, CallSession
+from .store import Store
+from .tts import Voice, VoicevoxClient, VoicevoxError
+
+MEMBER_REFRESH_SEC = 3 * 60 * 60
+HELP = (
+    "!tts join — この部屋の通話に入って読み上げを始める\n"
+    "!tts leave — この部屋の通話から抜ける\n"
+    "!tts voice <話者ID か 名前> — 自分の声を変える\n"
+    "!tts param speed=1.2 pitch=0.0 intonation=1.0 volume=1.0 — 自分の声の調整\n"
+    "!tts show — 自分の設定を見る\n"
+    "!tts on / !tts off — 自分の発言の読み上げを再開 / 停止\n"
+    "!tts say <文> — その場で1回だけ読む\n"
+    "!tts status — どの部屋に入っているか"
+)
+
+
+class RoomSession:
+    def __init__(self, room_id: str, call: CallSession):
+        self.room_id = room_id
+        self.call = call
+        self.queue: asyncio.Queue[tuple[str, str]] = asyncio.Queue()
+        self.worker: asyncio.Task | None = None
+
+
+class BotApp:
+    def __init__(self, cfg: Config, log: Any = None, store: Store | None = None,
+                 voicevox: VoicevoxClient | None = None, dry_run: bool = False,
+                 http: httpx.AsyncClient | None = None):
+        self.cfg = cfg
+        self.log = log
+        self.dry_run = dry_run
+        self.store = store or Store(cfg.db_path, default_speaker=cfg.tts.default_speaker)
+        self.tts = voicevox or VoicevoxClient(cfg.voicevox, log=log)
+        self.http = http
+        self.client: nio.AsyncClient | None = None
+        self.sessions: dict[str, RoomSession] = {}
+        self.since: str | None = None
+        self.call_id = ""
+        self.session_id = f"ttbot-{int(time.time())}"
+        self._refresh_task: asyncio.Task | None = None
+        self._stopping = asyncio.Event()
+
+    # --- 起動・停止 ---
+    async def start(self) -> None:
+        await self.tts.start()
+        if self.http is None:
+            self.http = httpx.AsyncClient(timeout=30.0)
+        self.client = await self._login()
+        await self.client.sync(timeout=10000)
+        if not self.dry_run:
+            await self._rejoin_stored_rooms()
+            self._refresh_task = asyncio.create_task(self._refresh_loop())
+
+    async def _login(self) -> nio.AsyncClient:
+        cfg = self.cfg.matrix
+        client = nio.AsyncClient(
+            cfg.homeserver,
+            cfg.user_id,
+            device_id=cfg.device_id,
+            store_path=str(self.cfg.db_path.parent / "nio"),
+        )
+        if cfg.access_token:
+            client.access_token = cfg.access_token
+        else:
+            resp = await client.login(cfg.password, device_name="ttbot")
+            if isinstance(resp, nio.LoginError):
+                raise RuntimeError(f"ログインできない: {resp.message}")
+        if self.log:
+            self.log.info("matrix.login", user_id=cfg.user_id, device_id=cfg.device_id)
+        return client
+
+    async def stop(self) -> None:
+        self._stopping.set()
+        if self._refresh_task:
+            self._refresh_task.cancel()
+        for session in list(self.sessions.values()):
+            await self._shutdown_session(session)
+        if self.client is not None:
+            await self.client.close()
+        if self.http is not None:
+            await self.http.aclose()
+        await self.tts.close()
+        self.store.close()
+
+    async def run_forever(self) -> None:
+        backoff = 1.0
+        while not self._stopping.is_set():
+            try:
+                resp = await self.client.sync(timeout=30000, since=self.since)
+                backoff = 1.0
+            except (nio.SyncError, httpx.HTTPError, OSError) as exc:
+                if self.log:
+                    self.log.warning("matrix.sync_failed", error=str(exc))
+                await asyncio.sleep(backoff)
+                backoff = min(backoff * 2, 30.0)
+                continue
+            if isinstance(resp, nio.SyncError):
+                await asyncio.sleep(backoff)
+                backoff = min(backoff * 2, 30.0)
+                continue
+            self.since = resp.next_batch
+            await self.handle_sync(resp)
+
+    # --- sync の処理 ---
+    async def handle_sync(self, resp: nio.SyncResponse) -> None:
+        for event in (resp.to_device.events if resp.to_device else []) or []:
+            if self.log and str(getattr(event, "type", "")).startswith(e2ee.EVENT_PREFIX):
+                keys = e2ee.parse_content(getattr(event, "content", {}) or {})
+                self.log.info("e2ee.keys_received", devices=list(keys))
+        for room_id, info in (resp.rooms.join or {}).items():
+            for event in (info.timeline.events if info.timeline else []) or []:
+                await self.handle_event(room_id, event)
+
+    async def handle_event(self, room_id: str, event: Any) -> None:
+        if isinstance(event, nio.RoomMessageText) or event.__class__.__name__ in (
+            "RoomMessageNotice", "RoomMessageEmote",
+        ):
+            body = getattr(event, "body", "") or ""
+            sender = getattr(event, "sender", "") or ""
+            await self.handle_message(room_id, sender, body,
+                                      getattr(event, "msgtype", "m.text"))
+
+    async def handle_message(self, room_id: str, sender: str, body: str,
+                             msgtype: str = "m.text") -> None:
+        prefix = self.cfg.matrix.command_prefix
+        if body.strip().startswith(prefix):
+            await self.handle_command(room_id, sender, body)
+            return
+        if room_id not in self.sessions:
+            return
+        if self.store.room_paused(room_id) or not self.store.user_enabled(sender):
+            return
+        if not text.should_read(body, own_user_id=self.cfg.matrix.user_id,
+                               prefix=prefix, sender=sender, msgtype=msgtype,
+                               max_chars=self.cfg.tts.max_chars):
+            return
+        self.sessions[room_id].queue.put_nowait(
+            (sender, text.clean(body, self.cfg.tts.max_chars))
+        )
+
+    # --- コマンド ---
+    async def handle_command(self, room_id: str, sender: str, body: str) -> None:
+        try:
+            cmd = commands.parse(body, self.cfg.matrix.command_prefix)
+        except commands.CommandError as exc:
+            await self.reply(room_id, str(exc))
+            return
+        if cmd is None:
+            return
+        if self.dry_run:
+            if self.log:
+                self.log.info("command.dry_run", room_id=room_id, sender=sender,
+                              command=cmd.name, args=list(cmd.args))
+            return
+        try:
+            await self._dispatch(room_id, sender, cmd)
+        except (commands.CommandError, VoicevoxError, sfu.SfuError, e2ee.E2eeError,
+                CallError, RuntimeError) as exc:
+            await self.reply(room_id, f"できなかった: {exc}")
+
+    async def _dispatch(self, room_id: str, sender: str, cmd: commands.Command) -> None:
+        if cmd.name in ("help",):
+            await self.reply(room_id, HELP)
+        elif cmd.name == "join":
+            await self.reply(room_id, await self.join_room(room_id))
+        elif cmd.name == "leave":
+            await self.reply(room_id, await self.leave_room(room_id))
+        elif cmd.name == "voice":
+            spec = commands.parse_speaker(cmd.args[0] if cmd.args else "")
+            speaker = await self.tts.resolve_speaker(spec)
+            voice = self.store.set_voice(sender, speaker=speaker)
+            await self.reply(room_id, f"声を {voice.speaker} にした")
+        elif cmd.name == "param":
+            params = commands.parse_assignments(cmd.args)
+            voice = self.store.set_voice(sender, params=params)
+            await self.reply(room_id, f"設定: {_fmt_voice(voice)}")
+        elif cmd.name == "show":
+            await self.reply(room_id, _fmt_voice(self.store.get_voice(sender)))
+        elif cmd.name == "on":
+            self.store.set_user_enabled(sender, True)
+            await self.reply(room_id, "自分の発言を読むようにした")
+        elif cmd.name == "off":
+            self.store.set_user_enabled(sender, False)
+            await self.reply(room_id, "自分の発言は読まないようにした")
+        elif cmd.name == "say":
+            if not cmd.args:
+                raise commands.CommandError("読む文を書いて")
+            if room_id not in self.sessions:
+                raise commands.CommandError("先に !tts join して")
+            self.sessions[room_id].queue.put_nowait((sender, " ".join(cmd.args)))
+        elif cmd.name == "status":
+            await self.reply(room_id, self._status())
+
+    def _status(self) -> str:
+        if not self.sessions:
+            return "いまはどの通話にも入ってない"
+        lines = []
+        for room_id, session in self.sessions.items():
+            lines.append(f"{room_id}: 入ってる（キュー {session.queue.qsize()}）")
+        return "\n".join(lines)
+
+    # --- 通話セッション ---
+    async def join_room(self, room_id: str) -> str:
+        if room_id in self.sessions:
+            return "もう入ってる"
+        sfu_cfg = await sfu.resolve_sfu(self.http, self.cfg.matrix, room_id)
+        key = e2ee.new_key()
+        identity = sfu.jwt_identity(sfu_cfg.token) or matrixrtc.membership_id(
+            self.cfg.matrix.user_id, self.cfg.matrix.device_id)
+
+        member = matrixrtc.build_call_member(
+            user_id=self.cfg.matrix.user_id,
+            device_id=self.cfg.matrix.device_id,
+            session_id=self.session_id,
+            livekit_service_url=sfu_cfg.service_url or sfu_cfg.url,
+            livekit_alias=room_id,
+            call_id=self.call_id,
+        )
+        await matrixrtc.put_member(self.client, room_id, member,
+                                   self.cfg.matrix.user_id, self.cfg.matrix.device_id)
+        await self._send_keys(room_id, key)
+
+        call = CallSession(room_id, sfu_cfg, key, identity=identity, log=self.log)
+        await call.connect()
+        session = RoomSession(room_id, call)
+        session.worker = asyncio.create_task(self._speak_worker(session))
+        self.sessions[room_id] = session
+        self.store.join_room(room_id)
+        return "通話に入った。この部屋のテキストを読むね"
+
+    async def leave_room(self, room_id: str) -> str:
+        session = self.sessions.pop(room_id, None)
+        await matrixrtc.remove_member(self.client, room_id,
+                                      self.cfg.matrix.user_id, self.cfg.matrix.device_id)
+        self.store.leave_room(room_id)
+        if session is None:
+            return "抜けた（入ってなかった）"
+        await self._shutdown_session(session)
+        return "通話から抜けた"
+
+    async def _shutdown_session(self, session: RoomSession) -> None:
+        if session.worker:
+            session.worker.cancel()
+        try:
+            await session.call.close()
+        except Exception:  # pragma: no cover - 切断失敗は無視
+            pass
+
+    async def _send_keys(self, room_id: str, key: bytes) -> None:
+        members = await self.client.joined_members(room_id)
+        user_ids = [m.user_id for m in members if m.user_id != self.cfg.matrix.user_id]
+        if not user_ids:
+            return
+        await e2ee.send_keys(
+            self.http, self.cfg.matrix.homeserver, self.cfg.matrix.access_token,
+            user_ids, e2ee.event_type(self.call_id),
+            e2ee.build_content(self.call_id, self.cfg.matrix.device_id, key),
+        )
+
+    async def _speak_worker(self, session: RoomSession) -> None:
+        while True:
+            sender, body = await session.queue.get()
+            try:
+                voice = _to_voice(self.store.get_voice(sender))
+                pcm, _ = await self.tts.synthesize(body, voice)
+                await session.call.speak(pcm)
+            except (VoicevoxError, CallError, asyncio.CancelledError) as exc:
+                if isinstance(exc, asyncio.CancelledError):
+                    raise
+                if self.log:
+                    self.log.warning("speak.failed", room_id=session.room_id,
+                                     error=str(exc))
+            except Exception as exc:  # pragma: no cover - 未知の失敗で止まらない
+                if self.log:
+                    self.log.warning("speak.unexpected", room_id=session.room_id,
+                                     error=str(exc))
+            finally:
+                session.queue.task_done()
+
+    async def _rejoin_stored_rooms(self) -> None:
+        for row in self.store.list_rooms():
+            room_id = row["room_id"]
+            try:
+                await self.join_room(room_id)
+                if self.log:
+                    self.log.info("room.rejoined", room_id=room_id)
+            except Exception as exc:
+                if self.log:
+                    self.log.warning("room.rejoin_failed", room_id=room_id, error=str(exc))
+
+    async def _refresh_loop(self) -> None:
+        while True:
+            await asyncio.sleep(MEMBER_REFRESH_SEC)
+            for room_id, session in list(self.sessions.items()):
+                try:
+                    member = matrixrtc.build_call_member(
+                        user_id=self.cfg.matrix.user_id,
+                        device_id=self.cfg.matrix.device_id,
+                        session_id=self.session_id,
+                        livekit_service_url=session.call.sfu.service_url or session.call.sfu.url,
+                        livekit_alias=room_id,
+                        call_id=self.call_id,
+                    )
+                    await matrixrtc.put_member(self.client, room_id, member,
+                                               self.cfg.matrix.user_id,
+                                               self.cfg.matrix.device_id)
+                except Exception as exc:  # pragma: no cover
+                    if self.log:
+                        self.log.warning("member.refresh_failed", room_id=room_id,
+                                         error=str(exc))
+
+    async def reply(self, room_id: str, body: str) -> None:
+        await self.client.room_send(
+            room_id, "m.room.message", {"msgtype": "m.text", "body": body},
+            ignore_unverified_devices=True,
+        )
+
+
+def _to_voice(voice) -> Voice:
+    return Voice(speaker=voice.speaker, style=voice.style, params=dict(voice.params))
+
+
+def _fmt_voice(voice) -> str:
+    params = " ".join(f"{k}={v}" for k, v in sorted((voice.params or {}).items()))
+    return f"speaker={voice.speaker} {params}".strip()

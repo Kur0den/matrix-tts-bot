@@ -1,0 +1,89 @@
+# matrix-tts-bot
+
+Matrix の通話（MatrixRTC / LiveKit）に「参加者」として入って、部屋のテキストを
+VOICEVOX で読み上げるボット。ブラウザは使わないので軽い。
+
+## できること
+
+- `!tts join` を打った部屋の通話に入り、その部屋の新着テキストを読み上げる
+- 部屋ごとに独立したセッション。別 space の部屋、連合先のホームサーバの部屋にも同時に入れる
+- 読み上げの声・速さ・ピッチ・抑揚・音量は**ユーザーごと**に保存され、その人の発言はその人の声で読まれる
+- 音声は E2EE（per-participant 鍵）で送る。鍵は `m.call.encryption_keys` でメンバーに配る
+- VOICEVOX は「既に動いている API を叩く」か「docker で自前で起動する」かを設定で選べる
+- 接続先のホームサーバは設定で変更できる
+
+## できないこと / 制限
+
+- 旧来の 1:1 VoIP 通話（P2P メッシュ）には入れない。Element Call 系のグループ通話が対象
+- 他の人の声を復号して聞き取る（STT）は未実装。今回の E2EE は「自分が喋る」方向だけ
+- `!tts join` / `!tts leave` は部屋の誰でも実行できる（個人用アカウント前提）
+- このコンテナでは docker デーモンが無いので `voicevox.mode = "docker"` は動かない
+
+## 準備
+
+```bash
+uv sync
+cp config.example.toml config.toml
+cp .env.example .env && chmod 600 .env
+```
+
+`.env` にボットの access token を書く（チャットや設定ファイルに直書きしない）。
+
+```dotenv
+TTBOT_MATRIX_HOMESERVER=https://matrix.org
+TTBOT_MATRIX_USER_ID=@your-bot:matrix.org
+TTBOT_MATRIX_DEVICE_ID=TTBOTDEVICE
+TTBOT_MATRIX_ACCESS_TOKEN=syt_...
+```
+
+VOICEVOX はどちらか:
+
+```bash
+# A. 既に動いているものを使う（config.toml の url を合わせる）
+mode = "http"
+url = "http://127.0.0.1:50021"
+
+# B. docker で起こす（dockerd があるホストで）
+mode = "docker"
+docker_image = "voicevox/voicevox_engine:cpu-latest"
+```
+
+`device_id` は固定の文字列でよい。`membershipID` と LiveKit の identity の突き合わせに使う。
+
+## 使い方
+
+```bash
+uv run python -m ttbot --print-config           # 解決後の設定（秘密は伏せ字）
+uv run python -m ttbot --voicevox-check         # VOICEVOX に繋がるか
+uv run python -m ttbot --print-join             # 出す予定の call.member を確認して終わる
+uv run python -m ttbot --dry-run                # sync してコマンド解釈だけログ（通話には入らない）
+uv run python -m ttbot                          # 本番（常駐）
+uv run python -m ttbot --say 'てすと' --room '!room:server'   # 1回だけ喋って抜ける
+```
+
+## コマンド
+
+| コマンド | 動き |
+| --- | --- |
+| `!tts join` | この部屋の通話に入る（以降、新着テキストを読む） |
+| `!tts leave` | 通話から抜ける |
+| `!tts voice 3` / `!tts voice ずんだもん` | 自分の声を変える |
+| `!tts param speed=1.2 pitch=-0.05 intonation=1.0 volume=1.0` | 自分の声の調整 |
+| `!tts show` | 自分の設定を見る |
+| `!tts on` / `!tts off` | 自分の発言の読み上げを再開 / 停止 |
+| `!tts say <文>` | その場で1回だけ読む |
+| `!tts status` | どの部屋に入っているか |
+
+## 仕組み
+
+1. `org.matrix.msc3401.call.member` を書いて「通話にいる」ことを示す
+2. 部屋側の `livekit_service_url` を取り、自分のホームサーバの OpenID で `/sfu/get` から JWT をもらう
+3. 鍵を生成し、`room.e2ee_manager.key_provider.set_key(自分, key, 0)` で送出を暗号化し、鍵は to-device で配る
+4. `AudioSource`（48kHz mono）で TTS の PCM を流す。Element Call は映像トラックの無い参加者の音声を購読しないので、160×120 の黒を1枚 publish しておく
+5. 部屋ごとに 1 本のキューで順番に喋る
+
+## テスト
+
+```bash
+uv run pytest -q
+```
