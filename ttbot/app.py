@@ -279,7 +279,7 @@ class BotApp:
                                            self.cfg.matrix.user_id,
                                            self.cfg.matrix.device_id, style=style)
         self.store.set_kv(f"state_key_style:{room_id}", style)
-        await self._send_keys(room_id, key)
+        await self._send_keys(room_id, key, identity)
 
         call = CallSession(room_id, sfu_cfg, key, identity=identity, log=self.log)
         await call.connect()
@@ -309,17 +309,21 @@ class BotApp:
         except Exception:  # pragma: no cover - 切断失敗は無視
             pass
 
-    async def _send_keys(self, room_id: str, key: bytes) -> None:
+    async def _send_keys(self, room_id: str, key: bytes, membership: str) -> None:
         resp = await self.client.joined_members(room_id)
         members = getattr(resp, "members", None) or []
         user_ids = [m.user_id for m in members if m.user_id != self.cfg.matrix.user_id]
         if not user_ids:
             return
-        await e2ee.send_keys(
-            self.http, self.cfg.matrix.homeserver, self.cfg.matrix.access_token,
-            user_ids, e2ee.event_type(self.call_id),
-            e2ee.build_content(self.call_id, self.cfg.matrix.device_id, key),
-        )
+        content = e2ee.build_content(room_id, membership, self.cfg.matrix.device_id, key)
+        try:
+            sent = await e2ee.send_keys(self.client, room_id, user_ids, content)
+        except e2ee.E2eeError as exc:
+            if self.log:
+                self.log.warning("e2ee.keys_failed", room_id=room_id, error=str(exc))
+            return
+        if self.log:
+            self.log.info("e2ee.keys_sent", room_id=room_id, devices=sent)
 
     async def _speak_worker(self, session: RoomSession) -> None:
         while True:

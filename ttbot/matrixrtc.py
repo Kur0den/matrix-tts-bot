@@ -42,6 +42,11 @@ def build_call_member(
     Element はこの ID で LiveKit の参加者と突き合わせるので、ずれると表示されない。
     """
     now = int(time.time() * 1000) if now_ms is None else now_ms
+    focus = {
+        "type": "livekit",
+        "livekit_service_url": livekit_service_url,
+        "livekit_alias": livekit_alias,
+    }
     return {
         "application": "m.call",
         "call_id": call_id,
@@ -52,13 +57,9 @@ def build_call_member(
         "session_id": session_id,
         "created_ts": now,
         "expires": now + MEMBER_TTL_MS,
-        "foci_active": [
-            {
-                "type": "livekit",
-                "livekit_service_url": livekit_service_url,
-                "livekit_alias": livekit_alias,
-            }
-        ],
+        # 旧実装（Element の Session 形式）は foci_preferred しか見ないので両方書く
+        "foci_active": [dict(focus)],
+        "foci_preferred": [dict(focus)],
         "feeds": [
             {"purpose": "m.usermedia", "audioMuted": False, "videoMuted": False}
         ],
