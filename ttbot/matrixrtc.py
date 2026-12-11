@@ -64,21 +64,29 @@ def pick_focus(content: dict[str, Any]) -> dict[str, Any] | None:
 
 async def put_member(client, room_id: str, content: dict[str, Any],
                      user_id: str, device_id: str) -> None:
-    await client.room_put_state(
+    resp = await client.room_put_state(
         room_id,
         CALL_MEMBER_TYPE,
         content,
         state_key=member_state_key(user_id, device_id),
     )
+    _check(resp, "call.member を書く")
 
 
 async def remove_member(client, room_id: str, user_id: str, device_id: str) -> None:
-    await client.room_put_state(
+    resp = await client.room_put_state(
         room_id,
         CALL_MEMBER_TYPE,
         {},
         state_key=member_state_key(user_id, device_id),
     )
+    _check(resp, "call.member を消す")
+
+
+def _check(resp: Any, what: str) -> None:
+    """nio はエラーを例外にせず返すので、ここで気づくようにする。"""
+    if type(resp).__name__.endswith("Error"):
+        raise RuntimeError(f"{what}のに失敗: {getattr(resp, 'message', resp)}")
 
 
 async def read_members(client, room_id: str) -> list[dict[str, Any]]:

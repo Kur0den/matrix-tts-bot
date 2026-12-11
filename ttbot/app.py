@@ -8,6 +8,7 @@ from typing import Any
 
 import httpx
 import nio
+from nio.events.room_events import RoomMessageEmote, RoomMessageNotice, RoomMessageText
 
 from . import commands, e2ee, matrixrtc, sfu, text
 from .config import Config
@@ -16,6 +17,13 @@ from .store import Store
 from .tts import Voice, VoicevoxClient, VoicevoxError
 
 MEMBER_REFRESH_SEC = 3 * 60 * 60
+
+# 読み上げ対象のメッセージ型（nio のクラス → m.room.message の msgtype）
+MESSAGE_TYPES = {
+    RoomMessageText: "m.text",
+    RoomMessageNotice: "m.notice",
+    RoomMessageEmote: "m.emote",
+}
 
 
 class RoomSession:
@@ -50,7 +58,9 @@ class BotApp:
         if self.http is None:
             self.http = httpx.AsyncClient(timeout=30.0)
         self.client = await self._login()
-        await self.client.sync(timeout=10000)
+        first = await self.client.sync(timeout=10000)
+        if isinstance(first, nio.SyncError):
+            raise RuntimeError(f"sync できない: {first.message}")
         if not self.dry_run:
             await self._rejoin_stored_rooms()
             self._refresh_task = asyncio.create_task(self._refresh_loop())
@@ -107,22 +117,22 @@ class BotApp:
 
     # --- sync の処理 ---
     async def handle_sync(self, resp: nio.SyncResponse) -> None:
-        for event in (resp.to_device.events if resp.to_device else []) or []:
+        for event in getattr(resp, "to_device_events", None) or []:
             if self.log and str(getattr(event, "type", "")).startswith(e2ee.EVENT_PREFIX):
                 keys = e2ee.parse_content(getattr(event, "content", {}) or {})
                 self.log.info("e2ee.keys_received", devices=list(keys))
-        for room_id, info in (resp.rooms.join or {}).items():
-            for event in (info.timeline.events if info.timeline else []) or []:
+        rooms = getattr(resp, "rooms", None)
+        for room_id, info in ((getattr(rooms, "join", None) or {}) if rooms else {}).items():
+            timeline = getattr(info, "timeline", None)
+            for event in (getattr(timeline, "events", None) or []):
                 await self.handle_event(room_id, event)
 
     async def handle_event(self, room_id: str, event: Any) -> None:
-        if isinstance(event, nio.RoomMessageText) or event.__class__.__name__ in (
-            "RoomMessageNotice", "RoomMessageEmote",
-        ):
-            body = getattr(event, "body", "") or ""
-            sender = getattr(event, "sender", "") or ""
-            await self.handle_message(room_id, sender, body,
-                                      getattr(event, "msgtype", "m.text"))
+        for cls, msgtype in MESSAGE_TYPES.items():
+            if isinstance(event, cls):
+                await self.handle_message(room_id, getattr(event, "sender", "") or "",
+                                          getattr(event, "body", "") or "", msgtype)
+                return
 
     async def handle_message(self, room_id: str, sender: str, body: str,
                              msgtype: str = "m.text") -> None:
@@ -253,7 +263,8 @@ class BotApp:
             pass
 
     async def _send_keys(self, room_id: str, key: bytes) -> None:
-        members = await self.client.joined_members(room_id)
+        resp = await self.client.joined_members(room_id)
+        members = getattr(resp, "members", None) or []
         user_ids = [m.user_id for m in members if m.user_id != self.cfg.matrix.user_id]
         if not user_ids:
             return
@@ -316,10 +327,18 @@ class BotApp:
                                          error=str(exc))
 
     async def reply(self, room_id: str, body: str) -> None:
-        await self.client.room_send(
-            room_id, "m.room.message", {"msgtype": "m.text", "body": body},
-            ignore_unverified_devices=True,
-        )
+        try:
+            resp = await self.client.room_send(
+                room_id, "m.room.message", {"msgtype": "m.text", "body": body},
+                ignore_unverified_devices=True,
+            )
+        except Exception as exc:  # pragma: no cover - 送信失敗で止まらない
+            if self.log:
+                self.log.warning("reply.failed", room_id=room_id, error=str(exc))
+            return
+        if type(resp).__name__.endswith("Error") and self.log:
+            self.log.warning("reply.failed", room_id=room_id,
+                             error=getattr(resp, "message", str(resp)))
 
 
 def _to_voice(voice) -> Voice:

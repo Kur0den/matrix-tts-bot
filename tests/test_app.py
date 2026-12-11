@@ -27,7 +27,6 @@ class FakeTTS:
     async def resolve_speaker(self, spec):
         return 1 if isinstance(spec, str) else spec
 
-
 class FakeCall:
     def __init__(self) -> None:
         self.spoken: list[int] = []
@@ -158,3 +157,72 @@ async def test_bare_prefix_shows_help(tmp_path: Path):
     app, _ = _app(tmp_path)
     await app.handle_message("!r:example.org", "@u:example.org", "!tts")
     assert "!tts status" in app.client.sent[-1]
+
+
+def _text_event(body: str, sender: str = "@u:example.org"):
+    """（テスト用）m.room.message を nio のイベントに変換する。"""
+    from nio.events import Event
+
+    return Event.parse_event({
+        "type": "m.room.message",
+        "event_id": "$e1",
+        "sender": sender,
+        "origin_server_ts": 1,
+        "content": {"msgtype": "m.text", "body": body},
+    })
+
+
+async def test_handle_event_reads_parsed_text_event(tmp_path: Path):
+    app, _ = _app(tmp_path)
+    session = _attach_session(app)
+    event = _text_event("やあ")
+    assert type(event).__name__ == "RoomMessageText"
+    await app.handle_event("!r:example.org", event)
+    assert session.queue.get_nowait() == ("@u:example.org", "やあ")
+
+
+def test_sync_response_field_name_is_what_we_read():
+    """nio が to_device_events を改名したらテストで気づけるようにする。"""
+    import dataclasses
+
+    from nio.responses import SyncResponse
+
+    names = {f.name for f in dataclasses.fields(SyncResponse)}
+    assert "to_device_events" in names
+    assert "to_device" not in names
+
+
+async def test_handle_sync_tolerates_missing_to_device(tmp_path: Path):
+    app, _ = _app(tmp_path)
+    await app.handle_sync(SimpleNamespace(rooms=None))
+
+
+async def test_handle_sync_reads_key_events_and_room_messages(tmp_path: Path):
+    """本物の SyncResponse で、鍵イベントと部屋メッセージが両方拾えること。"""
+    from nio.responses import SyncResponse
+
+    app, _ = _app(tmp_path)
+    session = _attach_session(app)
+    resp = SyncResponse.from_dict({
+        "next_batch": "s1",
+        "rooms": {"join": {"!r:example.org": {
+            "timeline": {"events": [{
+                "type": "m.room.message", "event_id": "$1",
+                "sender": "@u:example.org", "origin_server_ts": 1,
+                "content": {"msgtype": "m.text", "body": "よろしく"},
+            }], "limited": False, "prev_batch": "s0"},
+            "state": {"events": []}, "ephemeral": {"events": []},
+            "account_data": {"events": []}, "summary": {},
+        }}, "invite": {}, "leave": {}, "knock": {}},
+        "to_device": {"events": [{
+            "type": "m.call.encryption_keys", "sender": "@u:example.org",
+            "content": {"device_id": "D2", "keys": [{"key": "AAEC", "index": 0}]},
+        }]},
+        "device_lists": {"changed": [], "left": []},
+        "device_one_time_keys_count": {},
+        "presence": {"events": []},
+        "account_data": {"events": []},
+    })
+    await app.handle_sync(resp)
+    sender, body = session.queue.get_nowait()
+    assert (sender, body) == ("@u:example.org", "よろしく")
